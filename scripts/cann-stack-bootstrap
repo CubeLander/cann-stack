@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-bootstrap [--profile PATH] [--dry-run] <command>
+
+Commands:
+  preflight           Check host/user prerequisites before installation.
+  status              Print selected profile, packages, and target prefixes.
+  fetch               Download CANN toolkit, SOC ops, and NNAL run packages.
+  install-bootstrap   Install packages into the immutable bootstrap prefix.
+  install-stage       Install packages into the mutable staging prefix.
+  bootstrap           Run fetch, install-bootstrap, install-stage, and verify.
+  verify              Verify bootstrap and staging prefixes through clean env.
+  clean-prefixes      Remove generated bootstrap, staging, and probe prefixes.
+
+Environment:
+  CANN_STACK_OFFLINE=1    Require packages to already exist in DOWNLOAD_DIR.
+EOF
+}
+
+log() {
+  printf '[cann-stack] %s\n' "$*"
+}
+
+fail() {
+  printf '[cann-stack] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+load_profile() {
+  PROFILE="$(abspath "$PROFILE")"
+  [[ -f "$PROFILE" ]] || fail "profile not found: $PROFILE"
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+
+  : "${PROFILE_NAME:?missing PROFILE_NAME}"
+  : "${TARGET_SOC:?missing TARGET_SOC}"
+  : "${TARGET_ARCH:?missing TARGET_ARCH}"
+  : "${CANN_VERSION:?missing CANN_VERSION}"
+  : "${NNAL_VERSION:?missing NNAL_VERSION}"
+  : "${BOOTSTRAP_PREFIX:?missing BOOTSTRAP_PREFIX}"
+  : "${STAGING_PREFIX:?missing STAGING_PREFIX}"
+  : "${DOWNLOAD_DIR:?missing DOWNLOAD_DIR}"
+  : "${INSTALLER_HOME:=${HOME}/.cache/cann-stack/installer-home}"
+
+  BOOTSTRAP_PREFIX="$(abspath "$BOOTSTRAP_PREFIX")"
+  STAGING_PREFIX="$(abspath "$STAGING_PREFIX")"
+  DOWNLOAD_DIR="$(abspath "$DOWNLOAD_DIR")"
+  INSTALLER_HOME="$(abspath "$INSTALLER_HOME")"
+
+  if [[ "$TARGET_ARCH" == "auto" ]]; then
+    TARGET_ARCH="$(uname -m)"
+  fi
+  case "$TARGET_ARCH" in
+    aarch64|x86_64) ;;
+    *) fail "unsupported TARGET_ARCH: $TARGET_ARCH" ;;
+  esac
+}
+
+package_names() {
+  TOOLKIT_PACKAGE="Ascend-cann-toolkit_${CANN_VERSION}_linux-${TARGET_ARCH}.run"
+  OPS_PACKAGE="Ascend-cann-${TARGET_SOC}-ops_${CANN_VERSION}_linux-${TARGET_ARCH}.run"
+  NNAL_PACKAGE="Ascend-cann-nnal_${NNAL_VERSION}_linux-${TARGET_ARCH}.run"
+}
+
+package_url() {
+  local version="$1"
+  local package="$2"
+  printf 'https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%%20%s/%s\n' "$version" "$package"
+}
+
+run_cmd() {
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '[cann-stack][dry-run]'
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@"
+}
+
+download_one() {
+  local version="$1"
+  local package="$2"
+  local dest="$DOWNLOAD_DIR/$package"
+  local url
+  url="$(package_url "$version" "$package")"
+
+  if [[ -s "$dest" ]]; then
+    log "already downloaded: $dest"
+    return 0
+  fi
+
+  if [[ "${CANN_STACK_OFFLINE:-0}" == "1" ]]; then
+    fail "offline mode enabled and package is missing: $dest"
+  fi
+
+  run_cmd mkdir -p "$DOWNLOAD_DIR"
+  log "downloading $package"
+  run_cmd curl \
+    --fail \
+    --location \
+    --retry 5 \
+    --retry-delay 3 \
+    --header 'Referer: https://www.hiascend.com/' \
+    --output "$dest" \
+    "$url"
+}
+
+fetch_packages() {
+  package_names
+  download_one "$CANN_VERSION" "$TOOLKIT_PACKAGE"
+  download_one "$CANN_VERSION" "$OPS_PACKAGE"
+  download_one "$NNAL_VERSION" "$NNAL_PACKAGE"
+}
+
+user_in_group() {
+  local required_group="HwHiAiUser"
+  if id -nG | tr ' ' '\n' | grep -qx "$required_group"; then
+    return 0
+  fi
+  return 1
+}
+
+reject_host_prefix() {
+  local prefix="$1"
+  case "$prefix" in
+    /usr/local/Ascend|/usr/local/Ascend/*)
+      fail "refusing to install into host Ascend path: $prefix"
+      ;;
+  esac
+}
+
+check_installer_path_shadows() {
+  local prefix="$1"
+  local rel="${prefix#/}"
+  local part root_candidate
+
+  IFS=/ read -r -a parts <<< "$rel"
+  for part in "${parts[@]}"; do
+    [[ -n "$part" ]] || continue
+    root_candidate="/$part"
+    if [[ -e "$root_candidate" && ! -x "$root_candidate" ]]; then
+      echo "installer_path_shadow: $root_candidate exists but is not traversable by $(id -un)"
+      echo "installer_path_shadow_detail: Huawei OpsBase may mis-check path component '$part' as $root_candidate"
+      return 1
+    fi
+  done
+  return 0
+}
+
+preflight() {
+  local required_group="HwHiAiUser"
+  local ok=0
+
+  package_names
+  echo "install_mode: per-user isolated"
+  echo "install_for_all: false"
+  echo "current_user: $(id -un)"
+  echo "current_groups: $(id -nG)"
+  echo "required_group: $required_group"
+  if user_in_group; then
+    echo "required_group_active: yes"
+  else
+    echo "required_group_active: no"
+    echo "admin_action: sudo usermod -aG $required_group $(id -un)"
+    echo "after_admin_action: start a new login shell, or use sg $required_group if the group database already contains this user"
+    ok=1
+  fi
+
+  echo "bootstrap_prefix: $BOOTSTRAP_PREFIX"
+  echo "staging_prefix: $STAGING_PREFIX"
+  echo "installer_home: $INSTALLER_HOME"
+  reject_host_prefix "$BOOTSTRAP_PREFIX"
+  reject_host_prefix "$STAGING_PREFIX"
+  check_installer_path_shadows "$INSTALLER_HOME" || ok=1
+  check_installer_path_shadows "$BOOTSTRAP_PREFIX" || ok=1
+  check_installer_path_shadows "$STAGING_PREFIX" || ok=1
+
+  if [[ -e /etc/ascend_install.info ]]; then
+    echo "driver_install_info: /etc/ascend_install.info"
+    grep -E '^(UserName|UserGroup|Driver_Install_For_All|Driver_Install_Status)=' /etc/ascend_install.info || true
+  else
+    echo "driver_install_info: missing"
+  fi
+
+  return "$ok"
+}
+
+require_group_membership() {
+  if [[ "$DRY_RUN" == "1" ]]; then
+    preflight || true
+    return 0
+  fi
+
+  preflight
+}
+
+install_one() {
+  local prefix="$1"
+  local package="$2"
+  local env_script="${3:-}"
+  local package_path="$DOWNLOAD_DIR/$package"
+
+  if [[ "$DRY_RUN" != "1" ]]; then
+    [[ -s "$package_path" ]] || fail "package missing: $package_path"
+  fi
+  run_cmd mkdir -p "$prefix"
+  run_cmd mkdir -p "$INSTALLER_HOME"
+  log "installing $package into $prefix"
+  run_cmd chmod +x "$package_path"
+  if [[ -n "$env_script" ]]; then
+    run_cmd env \
+      HOME="$INSTALLER_HOME" \
+      USER="${USER:-$(id -un)}" \
+      LOGNAME="${LOGNAME:-$(id -un)}" \
+      PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}" \
+      bash --noprofile --norc -c '
+        set -eo pipefail
+        source "$1"
+        shift
+        exec "$@"
+      ' _ "$env_script" "$package_path" --install --install-path="$prefix" --quiet
+  else
+    run_cmd env \
+      HOME="$INSTALLER_HOME" \
+      USER="${USER:-$(id -un)}" \
+      LOGNAME="${LOGNAME:-$(id -un)}" \
+      "$package_path" --install --install-path="$prefix" --quiet
+  fi
+}
+
+install_prefix() {
+  local prefix="$1"
+  local env_script
+  reject_host_prefix "$prefix"
+  require_group_membership
+  package_names
+  install_one "$prefix" "$TOOLKIT_PACKAGE"
+  env_script="$(find_set_env "$prefix" || true)"
+  [[ -n "$env_script" ]] || fail "set_env.sh not found after toolkit install under $prefix"
+  install_one "$prefix" "$OPS_PACKAGE" "$env_script"
+  install_one "$prefix" "$NNAL_PACKAGE" "$env_script"
+}
+
+clean_prefixes() {
+  reject_host_prefix "$BOOTSTRAP_PREFIX"
+  reject_host_prefix "$STAGING_PREFIX"
+  for prefix in \
+    "$BOOTSTRAP_PREFIX" \
+    "$STAGING_PREFIX" \
+    "$INSTALLER_HOME" \
+    "$ROOT_DIR/.cache/cann-stack/probe" \
+    "$ROOT_DIR/.cache/cann-stack/bootstrap" \
+    "$ROOT_DIR/out/ascend-root"; do
+    if [[ -e "$prefix" ]]; then
+      run_cmd chmod -R u+w "$prefix"
+      run_cmd rm -rf "$prefix"
+    fi
+  done
+}
+
+find_set_env() {
+  local prefix="$1"
+  find "$prefix" -name set_env.sh -type f | sort | head -n 1
+}
+
+verify_prefix() {
+  local label="$1"
+  local prefix="$2"
+  local env_script
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "would verify $label prefix through a clean env: $prefix"
+    return 0
+  fi
+  env_script="$(find_set_env "$prefix" || true)"
+  [[ -n "$env_script" ]] || fail "$label set_env.sh not found under $prefix"
+
+  log "verifying $label via clean env: $env_script"
+  run_cmd env -i \
+    HOME="$INSTALLER_HOME" \
+    USER="${USER:-$(id -un)}" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    bash --noprofile --norc -lc "
+      set -eo pipefail
+      source '$env_script'
+      test -n \"\${ASCEND_HOME_PATH:-}\"
+      test -d \"\${ASCEND_HOME_PATH}/runtime/lib64\"
+      test -d \"\${ASCEND_HOME_PATH}/opp\"
+      printf 'ASCEND_HOME_PATH=%s\n' \"\$ASCEND_HOME_PATH\"
+      printf 'ASCEND_OPP_PATH=%s\n' \"\${ASCEND_OPP_PATH:-}\"
+      command -v atc >/dev/null 2>&1 || true
+    "
+}
+
+status() {
+  package_names
+  cat <<EOF
+profile: $PROFILE_NAME
+profile_file: $PROFILE
+target_soc: $TARGET_SOC
+target_arch: $TARGET_ARCH
+vllm_ascend: ${VLLM_ASCEND_VERSION:-unknown}
+cann: $CANN_VERSION
+nnal: $NNAL_VERSION
+torch: ${TORCH_VERSION:-unknown}
+torch_npu: ${TORCH_NPU_VERSION:-unknown}
+download_dir: $DOWNLOAD_DIR
+bootstrap_prefix: $BOOTSTRAP_PREFIX
+staging_prefix: $STAGING_PREFIX
+installer_home: $INSTALLER_HOME
+packages:
+  - $TOOLKIT_PACKAGE
+  - $OPS_PACKAGE
+  - $NNAL_PACKAGE
+user:
+  name: $(id -un)
+  groups: $(id -nG)
+  hw_hi_ai_user_active: $(if user_in_group; then echo yes; else echo no; fi)
+safety:
+  install_mode: per-user isolated
+  install_for_all: false
+EOF
+}
+
+COMMAND=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile)
+      [[ $# -ge 2 ]] || fail "--profile requires a path"
+      PROFILE="$2"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      COMMAND="$1"
+      shift
+      break
+      ;;
+  esac
+done
+
+[[ -n "$COMMAND" ]] || {
+  usage
+  exit 1
+}
+
+load_profile
+
+case "$COMMAND" in
+  preflight)
+    preflight
+    ;;
+  status)
+    status
+    ;;
+  fetch)
+    fetch_packages
+    ;;
+  install-bootstrap)
+    install_prefix "$BOOTSTRAP_PREFIX"
+    ;;
+  install-stage)
+    install_prefix "$STAGING_PREFIX"
+    ;;
+  bootstrap)
+    fetch_packages
+    install_prefix "$BOOTSTRAP_PREFIX"
+    install_prefix "$STAGING_PREFIX"
+    verify_prefix bootstrap "$BOOTSTRAP_PREFIX"
+    verify_prefix staging "$STAGING_PREFIX"
+    ;;
+  verify)
+    verify_prefix bootstrap "$BOOTSTRAP_PREFIX"
+    verify_prefix staging "$STAGING_PREFIX"
+    ;;
+  clean-prefixes)
+    clean_prefixes
+    ;;
+  *)
+    usage
+    fail "unknown command: $COMMAND"
+    ;;
+esac
