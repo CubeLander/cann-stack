@@ -85,9 +85,11 @@ Explicitly unset or overwrite:
 Recommended managed prefixes:
 
 ```text
-$HOME/.cache/cann-stack/bootstrap/Ascend
-$HOME/.cache/cann-stack/staging/Ascend
-$HOME/.cache/cann-stack/installer-home
+$HOME/.hust_ascend_runtime/cann/bootstrap/Ascend
+$HOME/.hust_ascend_runtime/cann/staging/Ascend
+$HOME/.hust_ascend_runtime/installer-home
+$HOME/.hust_ascend_runtime/downloads
+$HOME/.hust_ascend_runtime/extract
 out/artifacts
 out/logs
 components
@@ -162,8 +164,8 @@ For `cann-stack`, model this as an explicit bootstrap input:
 external:
   cann_toolkit:
     version: "9.0.0"
-    install_prefix: "$HOME/.cache/cann-stack/bootstrap/Ascend"
-    env_script: "$HOME/.cache/cann-stack/bootstrap/Ascend/cann/set_env.sh"
+    install_prefix: "$HOME/.hust_ascend_runtime/cann/bootstrap/Ascend"
+    env_script: "$HOME/.hust_ascend_runtime/cann/bootstrap/Ascend/cann/set_env.sh"
   host_driver:
     readonly: true
     driver_lib64: "/usr/local/Ascend/driver/lib64"
@@ -207,18 +209,20 @@ Related source repositories:
 Recommended bootstrap/staging layout:
 
 ```text
-$HOME/.cache/cann-stack/bootstrap/Ascend/   # pristine seed install; never mutate after verification
-$HOME/.cache/cann-stack/staging/Ascend/     # mutable staging install; source-built packages overlay here
-$HOME/.cache/cann-stack/installer-home/     # isolated HOME for Huawei installer metadata/logs
-out/artifacts/                              # built .run packages
-out/logs/                                   # build and smoke logs
+$HOME/.hust_ascend_runtime/cann/bootstrap/Ascend/   # pristine seed install; never mutate after verification
+$HOME/.hust_ascend_runtime/cann/staging/Ascend/     # mutable staging install; source-built packages overlay here
+$HOME/.hust_ascend_runtime/installer-home/          # isolated HOME for Huawei installer metadata/logs
+$HOME/.hust_ascend_runtime/downloads/               # official .run download cache
+$HOME/.hust_ascend_runtime/extract/                 # temporary extraction/debug files
+out/artifacts/                                      # built .run packages
+out/logs/                                           # build and smoke logs
 ```
 
 Bootstrap install flow:
 
 ```bash
-BOOTSTRAP_ROOT="$HOME/.cache/cann-stack/bootstrap/Ascend"
-STAGE_ROOT="$HOME/.cache/cann-stack/staging/Ascend"
+BOOTSTRAP_ROOT="$HOME/.hust_ascend_runtime/cann/bootstrap/Ascend"
+STAGE_ROOT="$HOME/.hust_ascend_runtime/cann/staging/Ascend"
 
 mkdir -p "$BOOTSTRAP_ROOT" "$STAGE_ROOT"
 
@@ -247,7 +251,7 @@ Observed installer quirks on this host:
 
 - `cann-opbase` can mis-check a path component such as `workspace` as `/workspace`. On this machine,
   `/workspace` points to another user's private directory, so repository-local install prefixes fail.
-  Keep generated install prefixes under `$HOME/.cache/cann-stack`.
+  Keep generated install prefixes under `$HOME/.hust_ascend_runtime/cann`.
 - `Ascend-cann-nnal` calls ATB/SIP installers that require `ASCEND_HOME_PATH` to point at the matching
   CANN tree. Source the just-installed prefix `set_env.sh` before installing ops and NNAL.
 - Use an isolated installer `HOME`, but expect some Huawei subpackages to still emit user-level logs under
@@ -928,7 +932,7 @@ components:
 Package install strategies:
 
 - `package_only`: build package but do not install.
-- `staging_install`: install into managed `out/ascend-root`.
+- `staging_install`: install into managed `$HOME/.hust_ascend_runtime/cann/staging/Ascend`.
 - `host_install`: install into host CANN tree; must require explicit user confirmation and should not be
   part of shared-machine workflows.
 
@@ -969,10 +973,8 @@ cann-stack/
     ascend-root/             # managed staging CANN prefix
     artifacts/               # .run/.whl/.tar.gz outputs
     logs/                    # stable build and smoke logs
-  .cache/cann-stack/
-    git/
-    third-party/
-    bootstrap/
+  .cache/
+    cann-stack/              # repo-local metadata only; not CANN install trees
 ```
 
 `components/` is managed by `cann-stack fetch`. Developers can either:
@@ -1070,7 +1072,7 @@ cann-stack doctor build-env
 cann-stack build ops_nn --package-mode custom --ops add --vendor-name cannstack
 
 # 5. Install into managed staging prefix only.
-cann-stack install ops_nn --prefix out/ascend-root
+cann-stack install ops_nn --prefix "$HOME/.hust_ascend_runtime/cann/staging/Ascend"
 
 # 6. Run focused smoke.
 cann-stack run smoke/op-add
@@ -1112,7 +1114,7 @@ cann-stack fetch --profile <profile>
 cann-stack lock update
 cann-stack patch
 cann-stack build runtime
-cann-stack install runtime --prefix out/ascend-root
+cann-stack install runtime --prefix "$HOME/.hust_ascend_runtime/cann/staging/Ascend"
 cann-stack doctor stack
 cann-stack run smoke/runtime-acl
 ```
@@ -1122,7 +1124,7 @@ Build output policy:
 - Every component writes logs to `out/logs/<component>/`.
 - Every component writes artifacts to `out/artifacts/<component>/`.
 - Build directories are per-component under `build/<component>/`.
-- Staging install is under `out/ascend-root/Ascend`.
+- Staging install is under `$HOME/.hust_ascend_runtime/cann/staging/Ascend`.
 - Host install is disabled unless a command explicitly opts in.
 
 ### Incremental Build Semantics
@@ -1220,8 +1222,8 @@ host_driver:
 
 cann:
   version: "9.0.0"
-  toolkit_prefix: ".cache/cann-stack/bootstrap/Ascend"
-  staging_prefix: "out/ascend-root/Ascend"
+  toolkit_prefix: "$HOME/.hust_ascend_runtime/cann/bootstrap/Ascend"
+  staging_prefix: "$HOME/.hust_ascend_runtime/cann/staging/Ascend"
 
 workflow:
   default_install_strategy: staging_install
@@ -1292,7 +1294,7 @@ cann-stack doctor host-driver
 cann-stack doctor build-env
 cann-stack patch
 cann-stack build [component]
-cann-stack install [component] --prefix out/ascend-root
+cann-stack install [component] --prefix "$HOME/.hust_ascend_runtime/cann/staging/Ascend"
 cann-stack run <recipe>
 cann-stack clean build [component]
 cann-stack report

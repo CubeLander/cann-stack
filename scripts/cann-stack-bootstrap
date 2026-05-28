@@ -22,7 +22,10 @@ Commands:
   clean-prefixes      Remove generated bootstrap, staging, and probe prefixes.
 
 Environment:
-  CANN_STACK_OFFLINE=1    Require packages to already exist in DOWNLOAD_DIR.
+  HUST_ASCEND_RUNTIME_ROOT=PATH
+      Default runtime workspace root. Defaults to $HOME/.hust_ascend_runtime.
+  CANN_STACK_OFFLINE=1
+      Require packages to already exist in DOWNLOAD_DIR.
 EOF
 }
 
@@ -56,12 +59,14 @@ load_profile() {
   : "${BOOTSTRAP_PREFIX:?missing BOOTSTRAP_PREFIX}"
   : "${STAGING_PREFIX:?missing STAGING_PREFIX}"
   : "${DOWNLOAD_DIR:?missing DOWNLOAD_DIR}"
-  : "${INSTALLER_HOME:=${HOME}/.cache/cann-stack/installer-home}"
+  : "${INSTALLER_HOME:=${HOME}/.hust_ascend_runtime/installer-home}"
+  : "${EXTRACT_DIR:=${HOME}/.hust_ascend_runtime/extract}"
 
   BOOTSTRAP_PREFIX="$(abspath "$BOOTSTRAP_PREFIX")"
   STAGING_PREFIX="$(abspath "$STAGING_PREFIX")"
   DOWNLOAD_DIR="$(abspath "$DOWNLOAD_DIR")"
   INSTALLER_HOME="$(abspath "$INSTALLER_HOME")"
+  EXTRACT_DIR="$(abspath "$EXTRACT_DIR")"
 
   if [[ "$TARGET_ARCH" == "auto" ]]; then
     TARGET_ARCH="$(uname -m)"
@@ -186,6 +191,8 @@ preflight() {
   echo "bootstrap_prefix: $BOOTSTRAP_PREFIX"
   echo "staging_prefix: $STAGING_PREFIX"
   echo "installer_home: $INSTALLER_HOME"
+  echo "download_dir: $DOWNLOAD_DIR"
+  echo "extract_dir: $EXTRACT_DIR"
   reject_host_prefix "$BOOTSTRAP_PREFIX"
   reject_host_prefix "$STAGING_PREFIX"
   check_installer_path_shadows "$INSTALLER_HOME" || ok=1
@@ -265,6 +272,7 @@ clean_prefixes() {
     "$BOOTSTRAP_PREFIX" \
     "$STAGING_PREFIX" \
     "$INSTALLER_HOME" \
+    "$EXTRACT_DIR" \
     "$ROOT_DIR/.cache/cann-stack/probe" \
     "$ROOT_DIR/.cache/cann-stack/bootstrap" \
     "$ROOT_DIR/out/ascend-root"; do
@@ -321,6 +329,7 @@ nnal: $NNAL_VERSION
 torch: ${TORCH_VERSION:-unknown}
 torch_npu: ${TORCH_NPU_VERSION:-unknown}
 download_dir: $DOWNLOAD_DIR
+extract_dir: $EXTRACT_DIR
 bootstrap_prefix: $BOOTSTRAP_PREFIX
 staging_prefix: $STAGING_PREFIX
 installer_home: $INSTALLER_HOME

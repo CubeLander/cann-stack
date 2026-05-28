@@ -63,8 +63,8 @@ The script intentionally does not use `--install-for-all`. That mode can make
 the Huawei installer require world-traversable parent directories such as
 `/home/<user>` with mode `755`, which is not acceptable for this temporary,
 per-user stack. The default mode is a per-user isolated install into
-`$HOME/.cache/cann-stack`. The script also runs Huawei installers with an
-isolated `HOME` under that state directory so per-user installer metadata stays
+`$HOME/.hust_ascend_runtime/cann`. The script also runs Huawei installers with an
+isolated `HOME` under `$HOME/.hust_ascend_runtime/installer-home` so per-user installer metadata stays
 with the temporary stack.
 
 If group membership was just added and the current shell has not picked it up
@@ -100,12 +100,19 @@ reads host driver state through `npu-smi` and driver library paths. CANN package
 are installed under:
 
 ```text
-$HOME/.cache/cann-stack/bootstrap/Ascend
-$HOME/.cache/cann-stack/staging/Ascend
-$HOME/.cache/cann-stack/installer-home
+$HOME/.hust_ascend_runtime/cann/bootstrap/Ascend
+$HOME/.hust_ascend_runtime/cann/staging/Ascend
+$HOME/.hust_ascend_runtime/installer-home
 ```
 
 Downloaded `.run` packages are cached under this repository's
-`.cache/cann-stack/downloads`.
+`$HOME/.hust_ascend_runtime/downloads`. Temporary extraction/debug files belong
+under `$HOME/.hust_ascend_runtime/extract`.
+
+Override all generated paths by setting:
+
+```bash
+HUST_ASCEND_RUNTIME_ROOT=/path/to/runtime-root scripts/cann-stack-bootstrap status
+```
 
 The bootstrap script refuses to install into `/usr/local/Ascend`.
