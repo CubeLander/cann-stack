@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BASELINE_FILE="$ROOT_DIR/config/baselines/cann-8.5.0.sources.tsv"
+RUNTIME_ROOT="${HUST_ASCEND_RUNTIME_ROOT:-${HOME}/.hust_ascend_runtime}"
+REPOS_ROOT="${CANN_STACK_REPOS_ROOT:-${RUNTIME_ROOT}/repos/cann-8.5.0}"
+COMMAND=""
+SELECTED=()
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-repos [options] <command> [repo...]
+
+Commands:
+  list        List repos from the selected baseline.
+  status      Show local checkout status under the repos root.
+  clone       Clone missing repos and checkout the locked baseline commit.
+
+Options:
+  --baseline PATH   Baseline TSV file. Defaults to config/baselines/cann-8.5.0.sources.tsv.
+  --root PATH       Local repos root. Defaults to $HUST_ASCEND_RUNTIME_ROOT/repos/cann-8.5.0,
+                    or $HOME/.hust_ascend_runtime/repos/cann-8.5.0.
+  -h,--help         Show this help.
+
+Examples:
+  scripts/cann-stack-repos status
+  scripts/cann-stack-repos clone ops-transformer
+  CANN_STACK_REPOS_ROOT=/data/cann-8.5.0-src scripts/cann-stack-repos clone
+EOF
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+selected_repo() {
+  local candidate="$1"
+  local selected
+
+  if [[ "${#SELECTED[@]}" == "0" ]]; then
+    return 0
+  fi
+
+  for selected in "${SELECTED[@]}"; do
+    if [[ "$candidate" == "$selected" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+read_baseline() {
+  local callback="$1"
+  local name manifest_path url revision revision_commit release_tag release_tag_commit
+
+  [[ -f "$BASELINE_FILE" ]] || {
+    echo "[ERROR] baseline file not found: $BASELINE_FILE" >&2
+    exit 1
+  }
+
+  while IFS=$'\t' read -r name manifest_path url revision revision_commit release_tag release_tag_commit; do
+    [[ -n "${name:-}" ]] || continue
+    [[ "$name" == \#* ]] && continue
+    selected_repo "$name" || continue
+    "$callback" "$name" "$manifest_path" "$url" "$revision" "$revision_commit" "${release_tag:-}" "${release_tag_commit:-}"
+  done < "$BASELINE_FILE"
+}
+
+repo_dest() {
+  local manifest_path="$1"
+  printf '%s/%s\n' "$REPOS_ROOT" "$manifest_path"
+}
+
+list_one() {
+  local name="$1" manifest_path="$2" url="$3" revision="$4" revision_commit="$5"
+  printf '%-18s %-24s %-8s %.12s %s\n' "$name" "$manifest_path" "$revision" "$revision_commit" "$url"
+}
+
+status_one() {
+  local name="$1" manifest_path="$2" url="$3" revision="$4" revision_commit="$5"
+  local dest current state match
+  dest="$(repo_dest "$manifest_path")"
+
+  if [[ ! -e "$dest" ]]; then
+    printf '%-18s missing  %s\n' "$name" "$dest"
+    return 0
+  fi
+
+  if [[ ! -d "$dest/.git" ]]; then
+    printf '%-18s invalid  %s exists but is not a git checkout\n' "$name" "$dest"
+    return 0
+  fi
+
+  current="$(git -C "$dest" rev-parse HEAD)"
+  if [[ -n "$(git -C "$dest" status --porcelain)" ]]; then
+    state="dirty"
+  else
+    state="clean"
+  fi
+  if [[ "$current" == "$revision_commit" ]]; then
+    match="locked"
+  else
+    match="different"
+  fi
+
+  printf '%-18s %-9s %-8s current=%.12s expected=%.12s %s\n' \
+    "$name" "$match" "$state" "$current" "$revision_commit" "$dest"
+}
+
+clone_one() {
+  local name="$1" manifest_path="$2" url="$3" revision="$4" revision_commit="$5"
+  local dest parent
+  dest="$(repo_dest "$manifest_path")"
+  parent="$(dirname "$dest")"
+
+  if [[ -e "$dest" ]]; then
+    if [[ -d "$dest/.git" ]]; then
+      echo "[SKIP] $name already exists: $dest"
+      status_one "$@"
+      return 0
+    fi
+    echo "[ERROR] $dest exists but is not a git checkout; refusing to modify it." >&2
+    return 1
+  fi
+
+  mkdir -p "$parent"
+  echo "[CLONE] $name -> $dest"
+  git clone "$url" "$dest"
+  git -C "$dest" checkout --detach "$revision_commit"
+  status_one "$@"
+}
+
+while (($#)); do
+  case "$1" in
+    --baseline)
+      shift
+      [[ $# -gt 0 ]] || { echo "[ERROR] missing value for --baseline" >&2; exit 2; }
+      BASELINE_FILE="$(abspath "$1")"
+      ;;
+    --root)
+      shift
+      [[ $# -gt 0 ]] || { echo "[ERROR] missing value for --root" >&2; exit 2; }
+      REPOS_ROOT="$1"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    list|status|clone)
+      COMMAND="$1"
+      ;;
+    *)
+      if [[ -z "$COMMAND" ]]; then
+        echo "[ERROR] unknown command or option: $1" >&2
+        usage >&2
+        exit 2
+      fi
+      SELECTED+=("$1")
+      ;;
+  esac
+  shift
+done
+
+[[ -n "$COMMAND" ]] || {
+  usage >&2
+  exit 2
+}
+
+case "$COMMAND" in
+  list)
+    read_baseline list_one
+    ;;
+  status)
+    read_baseline status_one
+    ;;
+  clone)
+    read_baseline clone_one
+    ;;
+esac

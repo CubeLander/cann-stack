@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+OVERLAY=""
+SHELL_FORMAT="bash"
+COMMAND="emit"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-env [options] [emit|summary|check]
+
+Commands:
+  emit      Print shell exports for the managed staging CANN + ATB env.
+            This is the default command.
+  summary   Print the resolved profile, environment scripts, and overlay paths.
+  check     Verify that the managed staging CANN + ATB env can be activated.
+
+Options:
+  --profile PATH   Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --overlay PATH   Optional overlay root to prepend after staging activation.
+  --shell bash     Output shell syntax. Only bash is currently supported.
+  -h,--help        Show this help.
+
+Examples:
+  eval "$(scripts/cann-stack-env)"
+  eval "$(scripts/cann-stack-env --overlay "$HOME/.hust_ascend_runtime/overlays/current")"
+  scripts/cann-stack-env summary
+EOF
+}
+
+fail() {
+  printf '[cann-stack-env] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+load_profile() {
+  PROFILE="$(abspath "$PROFILE")"
+  [[ -f "$PROFILE" ]] || fail "profile not found: $PROFILE"
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+
+  : "${PROFILE_NAME:?missing PROFILE_NAME}"
+  : "${TARGET_ARCH:?missing TARGET_ARCH}"
+  : "${CANN_VERSION:?missing CANN_VERSION}"
+  : "${NNAL_VERSION:?missing NNAL_VERSION}"
+  : "${STAGING_PREFIX:?missing STAGING_PREFIX}"
+
+  STAGING_PREFIX="$(abspath "$STAGING_PREFIX")"
+  if [[ "$TARGET_ARCH" == "auto" ]]; then
+    TARGET_ARCH="$(uname -m)"
+  fi
+}
+
+find_cann_env() {
+  local direct="$STAGING_PREFIX/cann-${CANN_VERSION}/set_env.sh"
+  if [[ -f "$direct" ]]; then
+    printf '%s\n' "$direct"
+    return 0
+  fi
+
+  find "$STAGING_PREFIX" -path "*/cann-${CANN_VERSION}/set_env.sh" -type f 2>/dev/null | sort | head -n 1
+}
+
+find_atb_env() {
+  local direct="$STAGING_PREFIX/nnal/atb/set_env.sh"
+  if [[ -f "$direct" ]]; then
+    printf '%s\n' "$direct"
+    return 0
+  fi
+
+  find "$STAGING_PREFIX/nnal" -path "*/atb/set_env.sh" -type f 2>/dev/null | sort | head -n 1
+}
+
+resolve_paths() {
+  CANN_ENV_SCRIPT="$(find_cann_env || true)"
+  ATB_ENV_SCRIPT="$(find_atb_env || true)"
+
+  [[ -n "$CANN_ENV_SCRIPT" ]] || fail "CANN set_env.sh not found under staging prefix: $STAGING_PREFIX"
+  [[ -n "$ATB_ENV_SCRIPT" ]] || fail "ATB set_env.sh not found under staging prefix: $STAGING_PREFIX"
+
+  if [[ -n "$OVERLAY" ]]; then
+    OVERLAY="$(abspath "$OVERLAY")"
+  fi
+}
+
+run_clean_env() {
+  env -i \
+    HOME="$HOME" \
+    USER="${USER:-$(id -un)}" \
+    LOGNAME="${LOGNAME:-$(id -un)}" \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    CANN_STACK_PROFILE="$PROFILE_NAME" \
+    CANN_STACK_PROFILE_FILE="$PROFILE" \
+    CANN_STACK_STAGING_PREFIX="$STAGING_PREFIX" \
+    CANN_STACK_CANN_ENV="$CANN_ENV_SCRIPT" \
+    CANN_STACK_ATB_ENV="$ATB_ENV_SCRIPT" \
+    CANN_STACK_OVERLAY="$OVERLAY" \
+    CANN_STACK_PYTHON_ENV="${HUST_ASCEND_RUNTIME_ROOT}/python/cann-${CANN_VERSION}-py39" \
+    CANN_STACK_TARGET_ARCH="$TARGET_ARCH" \
+    CANN_STACK_CANN_VERSION="$CANN_VERSION" \
+    CANN_STACK_NNAL_VERSION="$NNAL_VERSION" \
+    bash --noprofile --norc -s -- "$COMMAND" <<'CHILD'
+set -eo pipefail
+
+command="$1"
+
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="${PYTHONPATH:-}"
+export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
+export ASCEND_CUSTOM_OPP_PATH="${ASCEND_CUSTOM_OPP_PATH:-}"
+export ZSH_VERSION="${ZSH_VERSION:-}"
+
+prepend_path() {
+  local name="$1"
+  local value="$2"
+  [[ -n "$value" ]] || return 0
+
+  local current="${!name-}"
+  if [[ -n "$current" ]]; then
+    export "$name=$value:$current"
+  else
+    export "$name=$value"
+  fi
+}
+
+trim_colon_var() {
+  local name="$1"
+  local value="${!name-}"
+  while [[ "$value" == :* ]]; do value="${value#:}"; done
+  while [[ "$value" == *: ]]; do value="${value%:}"; done
+  export "$name=$value"
+}
+
+source "$CANN_STACK_CANN_ENV"
+source "$CANN_STACK_ATB_ENV"
+
+if [[ -d "$CANN_STACK_PYTHON_ENV" ]]; then
+  python_site="$("$CANN_STACK_PYTHON_ENV/bin/python" - <<'PY'
+import sysconfig
+print(sysconfig.get_paths()["purelib"])
+PY
+)"
+  prepend_path PYTHONPATH "$python_site"
+fi
+
+if [[ -n "$CANN_STACK_OVERLAY" ]]; then
+  export CANN_STACK_OVERLAY
+  prepend_path PATH "$CANN_STACK_OVERLAY/bin"
+  prepend_path LD_LIBRARY_PATH "$CANN_STACK_OVERLAY/lib"
+  prepend_path LD_LIBRARY_PATH "$CANN_STACK_OVERLAY/lib64"
+  prepend_path PYTHONPATH "$CANN_STACK_OVERLAY/python/site-packages"
+  prepend_path CMAKE_PREFIX_PATH "$CANN_STACK_OVERLAY/cmake"
+
+  if [[ -d "$CANN_STACK_OVERLAY/opp" ]]; then
+    export ASCEND_OPP_PATH="$CANN_STACK_OVERLAY/opp"
+    prepend_path PYTHONPATH "$CANN_STACK_OVERLAY/opp/built-in/op_impl/ai_core/tbe"
+    prepend_path LD_LIBRARY_PATH "$CANN_STACK_OVERLAY/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/$(uname -m)"
+
+    shopt -s nullglob
+    for vendor_env in "$CANN_STACK_OVERLAY"/opp/vendors/*/bin/set_env.bash; do
+      # Custom operator packages publish vendor-specific library and OPP paths here.
+      source "$vendor_env"
+    done
+    shopt -u nullglob
+    trim_colon_var ASCEND_CUSTOM_OPP_PATH
+    trim_colon_var LD_LIBRARY_PATH
+  fi
+fi
+
+emit_export() {
+  local name="$1"
+  printf 'export %s=%q\n' "$name" "${!name-}"
+}
+
+emit_env() {
+  local name
+  env | sed 's/=.*//' | sort | while IFS= read -r name; do
+    case "$name" in
+      PATH|LD_LIBRARY_PATH|PYTHONPATH|CMAKE_PREFIX_PATH|TOOLCHAIN_HOME)
+        emit_export "$name"
+        ;;
+      ASCEND_*|ATB_*|LCCL_*|CANN_STACK_*)
+        emit_export "$name"
+        ;;
+    esac
+  done
+}
+
+summary() {
+  cat <<EOF
+profile: $CANN_STACK_PROFILE
+profile_file: $CANN_STACK_PROFILE_FILE
+cann_version: $CANN_STACK_CANN_VERSION
+nnal_version: $CANN_STACK_NNAL_VERSION
+target_arch: $CANN_STACK_TARGET_ARCH
+staging_prefix: $CANN_STACK_STAGING_PREFIX
+cann_env: $CANN_STACK_CANN_ENV
+atb_env: $CANN_STACK_ATB_ENV
+overlay: ${CANN_STACK_OVERLAY:-none}
+ascend_home: ${ASCEND_HOME_PATH:-}
+ascend_opp: ${ASCEND_OPP_PATH:-}
+atb_home: ${ATB_HOME_PATH:-}
+ascend_custom_opp: ${ASCEND_CUSTOM_OPP_PATH:-}
+python_env: ${CANN_STACK_PYTHON_ENV:-}
+EOF
+}
+
+check_env() {
+  test -d "${ASCEND_HOME_PATH:?missing ASCEND_HOME_PATH}"
+  test -d "${ASCEND_OPP_PATH:?missing ASCEND_OPP_PATH}"
+  test -d "${ATB_HOME_PATH:?missing ATB_HOME_PATH}"
+  command -v atc >/dev/null 2>&1
+  summary
+}
+
+case "$command" in
+  emit)
+    emit_env
+    ;;
+  summary)
+    summary
+    ;;
+  check)
+    check_env
+    ;;
+  *)
+    printf '[cann-stack-env] ERROR: unknown command: %s\n' "$command" >&2
+    exit 2
+    ;;
+esac
+CHILD
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --overlay)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --overlay"
+      OVERLAY="$1"
+      ;;
+    --shell)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --shell"
+      SHELL_FORMAT="$1"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    emit|summary|check)
+      COMMAND="$1"
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+[[ "$SHELL_FORMAT" == "bash" ]] || fail "unsupported shell: $SHELL_FORMAT"
+
+load_profile
+resolve_paths
+run_clean_env

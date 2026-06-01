@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+OVERLAY="${HUST_ASCEND_RUNTIME_ROOT:-${HOME}/.hust_ascend_runtime}/overlays/current"
+FORCE=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-opp-view [options]
+
+Create an overlay OPP view at:
+
+  $OVERLAY/opp
+
+The view links read-only official OPP content back to staging while keeping
+$OVERLAY/opp/vendors writable for custom operator package installs.
+
+Options:
+  --profile PATH   Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --overlay PATH   Overlay root. Defaults to $HUST_ASCEND_RUNTIME_ROOT/overlays/current,
+                   or $HOME/.hust_ascend_runtime/overlays/current.
+  --force          Recreate an existing cann-stack-managed OPP view.
+  -h,--help        Show this help.
+EOF
+}
+
+fail() {
+  printf '[cann-stack-opp-view] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+load_profile() {
+  PROFILE="$(abspath "$PROFILE")"
+  [[ -f "$PROFILE" ]] || fail "profile not found: $PROFILE"
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+
+  : "${CANN_VERSION:?missing CANN_VERSION}"
+  : "${STAGING_PREFIX:?missing STAGING_PREFIX}"
+
+  STAGING_PREFIX="$(abspath "$STAGING_PREFIX")"
+  OVERLAY="$(abspath "$OVERLAY")"
+  SOURCE_OPP="$STAGING_PREFIX/cann-${CANN_VERSION}/opp"
+  OPP_VIEW="$OVERLAY/opp"
+
+  [[ -d "$SOURCE_OPP" ]] || fail "staging OPP not found: $SOURCE_OPP"
+}
+
+prepare_view() {
+  mkdir -p "$OVERLAY/bin" "$OVERLAY/lib64" "$OVERLAY/lib" "$OVERLAY/python/site-packages" "$OVERLAY/cmake"
+
+  if [[ -e "$OPP_VIEW" ]]; then
+    if [[ "$FORCE" != "1" ]]; then
+      fail "$OPP_VIEW already exists; re-run with --force to recreate it"
+    fi
+    if [[ ! -f "$OPP_VIEW/.cann-stack-opp-view" ]]; then
+      fail "$OPP_VIEW exists but is not marked as cann-stack managed; refusing to remove it"
+    fi
+    rm -rf "$OPP_VIEW"
+  fi
+
+  mkdir -p "$OPP_VIEW/vendors"
+  printf 'source_opp=%s\n' "$SOURCE_OPP" >"$OPP_VIEW/.cann-stack-opp-view"
+}
+
+link_entry() {
+  local src="$1"
+  local name
+  name="$(basename "$src")"
+
+  case "$name" in
+    vendors)
+      mkdir -p "$OPP_VIEW/vendors"
+      local vendor
+      shopt -s nullglob
+      for vendor in "$src"/*; do
+        ln -s "$vendor" "$OPP_VIEW/vendors/$(basename "$vendor")"
+      done
+      shopt -u nullglob
+      ;;
+    *)
+      ln -s "$src" "$OPP_VIEW/$name"
+      ;;
+  esac
+}
+
+create_view() {
+  local entry
+  shopt -s nullglob dotglob
+  for entry in "$SOURCE_OPP"/*; do
+    link_entry "$entry"
+  done
+  shopt -u nullglob dotglob
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --overlay)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --overlay"
+      OVERLAY="$1"
+      ;;
+    --force)
+      FORCE=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+load_profile
+prepare_view
+create_view
+
+echo "[OK] created OPP overlay view"
+echo "overlay: $OVERLAY"
+echo "opp_view: $OPP_VIEW"
+echo "source_opp: $SOURCE_OPP"

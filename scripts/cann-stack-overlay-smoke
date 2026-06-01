@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OVERLAY="${1:-${HUST_ASCEND_RUNTIME_ROOT:-${HOME}/.hust_ascend_runtime}/overlays/smoke}"
+
+mkdir -p \
+  "$OVERLAY/bin" \
+  "$OVERLAY/lib64" \
+  "$OVERLAY/lib" \
+  "$OVERLAY/python/site-packages" \
+  "$OVERLAY/cmake" \
+  "$OVERLAY/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/$(uname -m)"
+
+cat >"$OVERLAY/bin/atc" <<'EOF'
+#!/usr/bin/env bash
+echo "cann-stack overlay smoke atc: $0"
+EOF
+chmod +x "$OVERLAY/bin/atc"
+
+env_output="$("$ROOT_DIR/scripts/cann-stack-env" --overlay "$OVERLAY")"
+
+eval "$env_output"
+
+resolved_atc="$(command -v atc)"
+if [[ "$resolved_atc" != "$OVERLAY/bin/atc" ]]; then
+  echo "[FAIL] atc did not resolve from overlay: $resolved_atc" >&2
+  exit 1
+fi
+
+if [[ "${ASCEND_OPP_PATH:-}" != "$OVERLAY/opp" ]]; then
+  echo "[FAIL] ASCEND_OPP_PATH did not point to overlay OPP: ${ASCEND_OPP_PATH:-}" >&2
+  exit 1
+fi
+
+case "$LD_LIBRARY_PATH" in
+  "$OVERLAY/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/$(uname -m):$OVERLAY/lib64:$OVERLAY/lib:"*) ;;
+  *)
+    echo "[FAIL] overlay library paths are not first in LD_LIBRARY_PATH" >&2
+    echo "$LD_LIBRARY_PATH" >&2
+    exit 1
+    ;;
+esac
+
+case "$PYTHONPATH" in
+  "$OVERLAY/opp/built-in/op_impl/ai_core/tbe:$OVERLAY/python/site-packages:"*) ;;
+  *)
+    echo "[FAIL] overlay Python paths are not first in PYTHONPATH" >&2
+    echo "$PYTHONPATH" >&2
+    exit 1
+    ;;
+esac
+
+echo "[OK] overlay smoke passed"
+echo "overlay: $OVERLAY"
+echo "atc: $resolved_atc"
+echo "ASCEND_OPP_PATH: $ASCEND_OPP_PATH"

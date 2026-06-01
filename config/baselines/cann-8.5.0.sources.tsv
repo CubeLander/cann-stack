@@ -1,0 +1,26 @@
+# CANN 8.5.0 source baseline resolved from https://gitcode.com/cann/manifest.git branch/tag v8.5.0.
+# Manifest commit: 2dccad63ab46db3ecef9a32c0aeaeb0f7fb969e6
+# Manifest revision field for every project below is "8.5.0".
+# Columns:
+# name<TAB>manifest_path<TAB>url<TAB>revision<TAB>revision_commit<TAB>release_tag<TAB>release_tag_commit
+ops-math	ops/ops-math	https://gitcode.com/cann/ops-math.git	8.5.0	3203c8aac5f727cbbece633f2d1168c6bbf53f1f	v8.5.0	f1a42c5381bbd33981877ad87751d242663c2ce6
+opbase	opbase	https://gitcode.com/cann/opbase.git	8.5.0	6634808a928c51664f5cab9a036847fe7ac61842	v8.5.0	b27e949de1ce29df366a279adf3976f2660e669c
+ops-cv	ops/ops-cv	https://gitcode.com/cann/ops-cv.git	8.5.0	5aa474060337c075ef983d53ef6fb7f0eae99e8b	v8.5.0	a03cd58dee1c03732ccd2c9a14de79bb420fa82d
+ops-nn	ops/ops-nn	https://gitcode.com/cann/ops-nn.git	8.5.0	4c32445eefc1cea05dd430ed35c1b62605bd3ec0	v8.5.0	e9f5c1b3e0acba40c9ce0d9a7b9c157f4dea0029
+ops-transformer	ops/ops-transformer	https://gitcode.com/cann/ops-transformer.git	8.5.0	8fff8f9279086404073e2b38e51474792cae9e7b	v8.5.0	6ead121aded45355043b502756b6592fd7c30b14
+atvoss	asc/atvos	https://gitcode.com/cann/atvoss.git	8.5.0	9cc10640920020a6a508571e66fc6a3d81c03db3	v8.5.0	9cc10640920020a6a508571e66fc6a3d81c03db3
+hixl	hixl	https://gitcode.com/cann/hixl.git	8.5.0	3d8add31f71738631a8fcf29893923cd2e805093	v8.5.0	e0e9d3c031d88b3a247951eaa4aef709226ffc37
+hccl	hccl	https://gitcode.com/cann/hccl.git	8.5.0	8d6ed05e8443ca953d61e6fdc87cfb9ebaf4dcc8	v8.5.0	f2534cc721adf84798dfd73ede208e012bba9338
+hcomm	hcomm	https://gitcode.com/cann/hcomm.git	8.5.0	545e6dce787a1d268ac03a0b68b22ba502a2cc48	v8.5.0	d3cae0c5402398bb86e3a591e7d19706c0a1e552
+ge	air	https://gitcode.com/cann/ge.git	8.5.0	3a277246e881229308f4dcff45fe20855d94d75d	v8.5.0	49e1770c29af6f98e2667e2a04487a9b86c4a836
+metadef	metadef	https://gitcode.com/cann/metadef.git	8.5.0	bfb30ab0a696250b85a3ca06f915e6ea55c749a6	v8.5.0	d2f3f312dc1f1eda961d36050420ec8507e176ee
+graph-autofusion	graph-autofusion	https://gitcode.com/cann/graph-autofusion.git	8.5.0	79f6b29b1c7912fd0f99c7fa615b2b953218ce29	v8.5.0	f20b8ca30744c2be33826e89e9cc51d34b94ea04
+asc-devkit	asc-devkit	https://gitcode.com/cann/asc-devkit.git	8.5.0	fb2021fb9a33b445434f29b6de8cc930ed8b282a	v8.5.0	cc982f3abd7628a2ba3ef61063a0c220c9340c53
+runtime	runtime	https://gitcode.com/cann/runtime.git	8.5.0	a421ea8ebdffc4e603ddeb443f1f5dafd6f1d5a1	v8.5.0	c741ed4fd53c92c455545ba8f17f45bda5440942
+oam-tools	oam-tools	https://gitcode.com/cann/oam-tools.git	8.5.0	13386c5240b459ede0373f1c090d1337c5c7889c	v8.5.0	e1c7a79f4c080a46e22721ae1a8b99aafa1eaf10
+asc-tools	asc/asc-tools	https://gitcode.com/cann/asc-tools.git	8.5.0	f554c1808598c5263686921aa5c458e2d80d656a	v8.5.0	55e6174f42ad26ba35640c5c77aa814e57ebfa03
+pypto	pypto	https://gitcode.com/cann/pypto.git	8.5.0	04662f21cbeaf5568679894187bccf07e4daf238		
+pto-isa	pto-isa	https://gitcode.com/cann/pto-isa.git	8.5.0	8eaf953598f19d8689a4b7ef76b1e065eaabe8fd		
+amct	amct	https://gitcode.com/cann/amct.git	8.5.0	128557296c75ac73eff9bef183a1d9f373a2d66d		
+atvc	atvc	https://gitcode.com/cann/atvc.git	8.5.0	aee57f5aee612c8310eb06b4c18c0644c44fe000	v8.5.0	aee57f5aee612c8310eb06b4c18c0644c44fe000
+driver	driver	https://gitcode.com/cann/driver.git	8.5.0	f17a6387a4a7938205cc9c4aa923e19668a7aeb1	v8.5.0	f17a6387a4a7938205cc9c4aa923e19668a7aeb1

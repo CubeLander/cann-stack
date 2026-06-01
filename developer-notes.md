@@ -99,6 +99,16 @@ build
 Install self-built `.run` packages only into a staging prefix, never into host `/usr/local/Ascend` by
 default.
 
+For the environment-overlay design that lets only selected source-built
+artifacts override the official seed install, see
+[`docs/overlay-environment.md`](docs/overlay-environment.md).
+
+For CANN 8.5.0 source baseline resolution from upstream `release-management`
+and `manifest`, see
+[`docs/cann-baseline-resolution.md`](docs/cann-baseline-resolution.md). The
+current source lock is
+[`config/baselines/cann-8.5.0.sources.tsv`](config/baselines/cann-8.5.0.sources.tsv).
+
 ## Upstream Sources
 
 Primary upstream entry points:

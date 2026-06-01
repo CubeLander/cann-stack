@@ -1,0 +1,11 @@
+# Python dependencies required by CANN 8.5.0 TBE/opc when building source ops.
+absl-py
+attrs
+cloudpickle
+decorator>=5.1
+ml-dtypes
+mpmath
+psutil
+scipy
+sympy
+tornado

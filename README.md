@@ -87,6 +87,44 @@ Verify both prefixes through a clean environment:
 scripts/cann-stack-bootstrap verify
 ```
 
+Install the Python packages required by CANN TBE/opc source-op builds into a
+runtime-managed venv:
+
+```bash
+scripts/cann-stack-python-env install
+```
+
+Activate the managed staging CANN + ATB environment in the current shell:
+
+```bash
+eval "$(scripts/cann-stack-env)"
+```
+
+Activate it with a source-built overlay taking precedence:
+
+```bash
+scripts/cann-stack-opp-view
+eval "$(scripts/cann-stack-env --overlay "$HOME/.hust_ascend_runtime/overlays/current")"
+```
+
+Run a quick overlay precedence smoke test:
+
+```bash
+scripts/cann-stack-overlay-smoke
+```
+
+Inspect the resolved activation inputs without changing the current shell:
+
+```bash
+scripts/cann-stack-env summary
+scripts/cann-stack-env check
+```
+
+`cann-stack-env` keeps CANN on `/usr/bin/python3.9` but prepends the managed
+venv's `site-packages` when it exists. This avoids making conda part of the
+default runtime boundary while still providing the Python modules needed by
+source-built custom ops.
+
 Use another profile:
 
 ```bash

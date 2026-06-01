@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+PYTHON_BIN="/usr/bin/python3.9"
+COMMAND="install"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-python-env [options] [install|print-site]
+
+Commands:
+  install     Create/update the managed Python dependency venv. Default.
+  print-site  Print the managed venv site-packages path.
+
+Options:
+  --profile PATH   Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --python PATH    Python interpreter. Defaults to /usr/bin/python3.9.
+  -h,--help        Show this help.
+EOF
+}
+
+fail() {
+  printf '[cann-stack-python-env] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+load_profile() {
+  PROFILE="$(abspath "$PROFILE")"
+  [[ -f "$PROFILE" ]] || fail "profile not found: $PROFILE"
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+
+  : "${CANN_VERSION:?missing CANN_VERSION}"
+  : "${HUST_ASCEND_RUNTIME_ROOT:?missing HUST_ASCEND_RUNTIME_ROOT}"
+
+  PY_ENV_DIR="$HUST_ASCEND_RUNTIME_ROOT/python/cann-${CANN_VERSION}-py39"
+  REQ_FILE="$ROOT_DIR/config/python/cann-${CANN_VERSION}-build-requirements.txt"
+  [[ -f "$REQ_FILE" ]] || fail "requirements not found: $REQ_FILE"
+}
+
+site_packages() {
+  "$PY_ENV_DIR/bin/python" - <<'PY'
+import sysconfig
+print(sysconfig.get_paths()["purelib"])
+PY
+}
+
+install_env() {
+  [[ -x "$PYTHON_BIN" ]] || fail "python not executable: $PYTHON_BIN"
+  if [[ ! -d "$PY_ENV_DIR" ]]; then
+    "$PYTHON_BIN" -m venv "$PY_ENV_DIR"
+  fi
+
+  "$PY_ENV_DIR/bin/python" -m pip install --upgrade pip
+  "$PY_ENV_DIR/bin/python" -m pip install -r "$REQ_FILE"
+
+  printf '[OK] CANN Python dependency env ready\n'
+  printf 'env: %s\n' "$PY_ENV_DIR"
+  printf 'site_packages: %s\n' "$(site_packages)"
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --python)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --python"
+      PYTHON_BIN="$1"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    install|print-site)
+      COMMAND="$1"
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+load_profile
+
+case "$COMMAND" in
+  install)
+    install_env
+    ;;
+  print-site)
+    [[ -x "$PY_ENV_DIR/bin/python" ]] || fail "env not found: $PY_ENV_DIR"
+    site_packages
+    ;;
+  *)
+    fail "unknown command: $COMMAND"
+    ;;
+esac
