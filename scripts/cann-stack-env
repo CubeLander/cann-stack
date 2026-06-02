@@ -7,6 +7,7 @@ PROFILE="$DEFAULT_PROFILE"
 OVERLAY=""
 SHELL_FORMAT="bash"
 COMMAND="emit"
+INCLUDE_PYTHON_ENV=1
 
 usage() {
   cat <<'EOF'
@@ -22,6 +23,7 @@ Commands:
 Options:
   --profile PATH   Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
   --overlay PATH   Optional overlay root to prepend after staging activation.
+  --no-python-env  Do not prepend the managed CANN build-dependency venv.
   --shell bash     Output shell syntax. Only bash is currently supported.
   -h,--help        Show this help.
 
@@ -107,6 +109,7 @@ run_clean_env() {
     CANN_STACK_ATB_ENV="$ATB_ENV_SCRIPT" \
     CANN_STACK_OVERLAY="$OVERLAY" \
     CANN_STACK_PYTHON_ENV="${HUST_ASCEND_RUNTIME_ROOT}/python/cann-${CANN_VERSION}-py39" \
+    CANN_STACK_INCLUDE_PYTHON_ENV="$INCLUDE_PYTHON_ENV" \
     CANN_STACK_TARGET_ARCH="$TARGET_ARCH" \
     CANN_STACK_CANN_VERSION="$CANN_VERSION" \
     CANN_STACK_NNAL_VERSION="$NNAL_VERSION" \
@@ -145,7 +148,7 @@ trim_colon_var() {
 source "$CANN_STACK_CANN_ENV"
 source "$CANN_STACK_ATB_ENV"
 
-if [[ -d "$CANN_STACK_PYTHON_ENV" ]]; then
+if [[ "$CANN_STACK_INCLUDE_PYTHON_ENV" == "1" && -d "$CANN_STACK_PYTHON_ENV" ]]; then
   python_site="$("$CANN_STACK_PYTHON_ENV/bin/python" - <<'PY'
 import sysconfig
 print(sysconfig.get_paths()["purelib"])
@@ -163,13 +166,11 @@ if [[ -n "$CANN_STACK_OVERLAY" ]]; then
   prepend_path CMAKE_PREFIX_PATH "$CANN_STACK_OVERLAY/cmake"
 
   if [[ -d "$CANN_STACK_OVERLAY/opp" ]]; then
-    export ASCEND_OPP_PATH="$CANN_STACK_OVERLAY/opp"
-    prepend_path PYTHONPATH "$CANN_STACK_OVERLAY/opp/built-in/op_impl/ai_core/tbe"
-    prepend_path LD_LIBRARY_PATH "$CANN_STACK_OVERLAY/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/$(uname -m)"
-
     shopt -s nullglob
     for vendor_env in "$CANN_STACK_OVERLAY"/opp/vendors/*/bin/set_env.bash; do
       # Custom operator packages publish vendor-specific library and OPP paths here.
+      # Keep ASCEND_OPP_PATH pointed at the official staging OPP. Some ACL
+      # runtime registries do not tolerate an OPP root made of symlinks.
       source "$vendor_env"
     done
     shopt -u nullglob
@@ -213,6 +214,7 @@ ascend_opp: ${ASCEND_OPP_PATH:-}
 atb_home: ${ATB_HOME_PATH:-}
 ascend_custom_opp: ${ASCEND_CUSTOM_OPP_PATH:-}
 python_env: ${CANN_STACK_PYTHON_ENV:-}
+python_env_included: ${CANN_STACK_INCLUDE_PYTHON_ENV:-}
 EOF
 }
 
@@ -253,6 +255,9 @@ while (($#)); do
       shift
       [[ $# -gt 0 ]] || fail "missing value for --overlay"
       OVERLAY="$1"
+      ;;
+    --no-python-env)
+      INCLUDE_PYTHON_ENV=0
       ;;
     --shell)
       shift

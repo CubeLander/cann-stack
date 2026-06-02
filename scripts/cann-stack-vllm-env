@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+OVERLAY="${HUST_ASCEND_RUNTIME_ROOT:-${HOME}/.hust_ascend_runtime}/overlays/current"
+PYTHON_BIN=""
+COMMAND="emit"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-vllm-env [options] [emit|install|summary|check]
+
+Commands:
+  emit      Print shell exports for CANN + overlay + vLLM runtime venv.
+            This is the default command.
+  install   Create/update the vLLM runtime venv and install pinned packages.
+  summary   Print resolved runtime paths.
+  check     Verify imports for torch, torch_npu, vllm, and vllm_ascend.
+
+Options:
+  --profile PATH   Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --overlay PATH   Overlay root. Defaults to $HUST_ASCEND_RUNTIME_ROOT/overlays/current.
+  --python PATH    Python interpreter for the vLLM venv. Defaults to managed CPython,
+                   then python3.11, then python3.10.
+  -h,--help        Show this help.
+
+Examples:
+  scripts/cann-stack-runtime-python install
+  scripts/cann-stack-vllm-env install
+  eval "$(scripts/cann-stack-vllm-env)"
+  scripts/cann-stack-vllm-env check
+EOF
+}
+
+fail() {
+  printf '[cann-stack-vllm-env] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+load_profile() {
+  PROFILE="$(abspath "$PROFILE")"
+  [[ -f "$PROFILE" ]] || fail "profile not found: $PROFILE"
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+
+  : "${HUST_ASCEND_RUNTIME_ROOT:?missing HUST_ASCEND_RUNTIME_ROOT}"
+  : "${VLLM_VERSION:?missing VLLM_VERSION}"
+  : "${VLLM_ASCEND_VERSION:?missing VLLM_ASCEND_VERSION}"
+  : "${VLLM_LOCAL_VERSION:?missing VLLM_LOCAL_VERSION}"
+  : "${VLLM_SOURCE_REPO:?missing VLLM_SOURCE_REPO}"
+  : "${VLLM_SOURCE_COMMIT:?missing VLLM_SOURCE_COMMIT}"
+  : "${VLLM_TARGET_DEVICE:?missing VLLM_TARGET_DEVICE}"
+  : "${VLLM_PYTHON_MIN:?missing VLLM_PYTHON_MIN}"
+  : "${VLLM_PYTHON_MAX_EXCLUSIVE:?missing VLLM_PYTHON_MAX_EXCLUSIVE}"
+
+  OVERLAY="$(abspath "$OVERLAY")"
+  UV_PYTHON_ROOT="$HUST_ASCEND_RUNTIME_ROOT/python/uv"
+  REQ_FILE="$ROOT_DIR/config/python/vllm-ascend-${VLLM_ASCEND_VERSION}-runtime-requirements.txt"
+  VLLM_REQ_FILE="$ROOT_DIR/config/python/vllm-${VLLM_VERSION}-empty-runtime-requirements.txt"
+  [[ -f "$REQ_FILE" ]] || fail "requirements not found: $REQ_FILE"
+  [[ -f "$VLLM_REQ_FILE" ]] || fail "requirements not found: $VLLM_REQ_FILE"
+  VLLM_SOURCE_DIR="${VLLM_SOURCE_DIR:-$HUST_ASCEND_RUNTIME_ROOT/repos/vllm/vllm-${VLLM_VERSION}}"
+}
+
+find_uv_python() {
+  local candidate
+  shopt -s nullglob
+  for candidate in "$UV_PYTHON_ROOT"/cpython-3.11-*/bin/python3.11 "$UV_PYTHON_ROOT"/cpython-3.10-*/bin/python3.10; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+resolve_python() {
+  if [[ -z "$PYTHON_BIN" ]]; then
+    if PYTHON_BIN="$(find_uv_python)"; then
+      :
+    elif command -v python3.11 >/dev/null 2>&1; then
+      PYTHON_BIN="$(command -v python3.11)"
+    elif command -v python3.10 >/dev/null 2>&1; then
+      PYTHON_BIN="$(command -v python3.10)"
+    else
+      fail "Python >=${VLLM_PYTHON_MIN},<${VLLM_PYTHON_MAX_EXCLUSIVE} not found. Run scripts/cann-stack-runtime-python install first."
+    fi
+  fi
+
+  [[ -x "$PYTHON_BIN" ]] || fail "python not executable: $PYTHON_BIN"
+  resolve_python_lib_dir
+  validate_python_version
+
+  PY_TAG="$(run_python - <<'PY'
+import sys
+print(f"py{sys.version_info.major}{sys.version_info.minor}")
+PY
+)"
+  VLLM_ENV_DIR="$HUST_ASCEND_RUNTIME_ROOT/python/vllm-ascend-${VLLM_ASCEND_VERSION}-${PY_TAG}"
+}
+
+resolve_python_lib_dir() {
+  local prefix
+  prefix="$(cd "$(dirname "$PYTHON_BIN")/.." && pwd)"
+  PYTHON_PREFIX="$prefix"
+  PYTHON_LIB_DIR=""
+  if compgen -G "$PYTHON_PREFIX/lib/libpython*.so*" >/dev/null; then
+    PYTHON_LIB_DIR="$PYTHON_PREFIX/lib"
+  fi
+}
+
+python_ld_path() {
+  if [[ -n "${PYTHON_LIB_DIR:-}" ]]; then
+    printf '%s:%s\n' "$PYTHON_LIB_DIR" "${LD_LIBRARY_PATH:-}"
+  else
+    printf '%s\n' "${LD_LIBRARY_PATH:-}"
+  fi
+}
+
+run_python() {
+  PYTHONPATH="" PYTHONNOUSERSITE=1 LD_LIBRARY_PATH="$(python_ld_path)" "$PYTHON_BIN" "$@"
+}
+
+resolve_python_optional() {
+  local saved_python="$PYTHON_BIN"
+  if [[ -z "$PYTHON_BIN" ]]; then
+    if PYTHON_BIN="$(find_uv_python)"; then
+      :
+    elif command -v python3.11 >/dev/null 2>&1; then
+      PYTHON_BIN="$(command -v python3.11)"
+    elif command -v python3.10 >/dev/null 2>&1; then
+      PYTHON_BIN="$(command -v python3.10)"
+    fi
+  fi
+
+  if [[ -n "$PYTHON_BIN" && -x "$PYTHON_BIN" ]]; then
+    resolve_python_lib_dir
+  fi
+
+  if [[ -n "$PYTHON_BIN" && -x "$PYTHON_BIN" ]] && validate_python_version 2>/dev/null; then
+    PY_TAG="$(run_python - <<'PY'
+import sys
+print(f"py{sys.version_info.major}{sys.version_info.minor}")
+PY
+)"
+    VLLM_ENV_DIR="$HUST_ASCEND_RUNTIME_ROOT/python/vllm-ascend-${VLLM_ASCEND_VERSION}-${PY_TAG}"
+    return 0
+  fi
+
+  PYTHON_BIN="${saved_python:-not-found}"
+  if [[ "$PYTHON_BIN" != "not-found" ]]; then
+    PYTHON_BIN="$PYTHON_BIN (unsupported)"
+  fi
+  VLLM_ENV_DIR="unavailable until scripts/cann-stack-runtime-python install completes"
+}
+
+validate_python_version() {
+  run_python - "$VLLM_PYTHON_MIN" "$VLLM_PYTHON_MAX_EXCLUSIVE" <<'PY'
+import sys
+
+def parse(value):
+    return tuple(int(part) for part in value.split("."))
+
+current = sys.version_info[:3]
+minimum = parse(sys.argv[1])
+maximum = parse(sys.argv[2])
+if not (minimum <= current < maximum):
+    raise SystemExit(
+        f"Python {'.'.join(map(str, current))} is unsupported; "
+        f"expected >= {sys.argv[1]}, < {sys.argv[2]}"
+    )
+PY
+}
+
+ensure_venv() {
+  if [[ ! -d "$VLLM_ENV_DIR" ]]; then
+    run_python -m venv "$VLLM_ENV_DIR"
+  fi
+  PYTHONPATH="" PYTHONNOUSERSITE=1 LD_LIBRARY_PATH="$(python_ld_path)" \
+    "$VLLM_ENV_DIR/bin/python" -m pip install --upgrade pip setuptools wheel packaging
+}
+
+ensure_vllm_source() {
+  if [[ -d "$VLLM_SOURCE_DIR/.git" ]]; then
+    local current
+    current="$(git -C "$VLLM_SOURCE_DIR" rev-parse HEAD)"
+    if [[ "$current" != "$VLLM_SOURCE_COMMIT" ]]; then
+      if [[ -n "$(git -C "$VLLM_SOURCE_DIR" status --porcelain)" ]]; then
+        fail "vLLM source is dirty at $VLLM_SOURCE_DIR and is not at $VLLM_SOURCE_COMMIT"
+      fi
+      git -C "$VLLM_SOURCE_DIR" fetch origin "$VLLM_SOURCE_COMMIT"
+      git -C "$VLLM_SOURCE_DIR" checkout "$VLLM_SOURCE_COMMIT"
+    fi
+    return
+  fi
+
+  mkdir -p "$(dirname "$VLLM_SOURCE_DIR")"
+  git clone "$VLLM_SOURCE_REPO" "$VLLM_SOURCE_DIR"
+  git -C "$VLLM_SOURCE_DIR" checkout "$VLLM_SOURCE_COMMIT"
+}
+
+install_env() {
+  resolve_python
+  ensure_venv
+  ensure_vllm_source
+  bash --noprofile --norc -lc "
+    set -euo pipefail
+    eval \"\$('$ROOT_DIR/scripts/cann-stack-env' --profile '$PROFILE' --overlay '$OVERLAY' --no-python-env)\"
+    export LD_LIBRARY_PATH='$PYTHON_LIB_DIR':\"\${LD_LIBRARY_PATH:-}\"
+    source '$VLLM_ENV_DIR/bin/activate'
+    PYTHONPATH='' PYTHONNOUSERSITE=1 python -m pip install -r '$REQ_FILE'
+    PYTHONPATH='' PYTHONNOUSERSITE=1 python -m pip install -r '$VLLM_REQ_FILE'
+    cd '$VLLM_SOURCE_DIR'
+    VLLM_TARGET_DEVICE='$VLLM_TARGET_DEVICE' \
+      VLLM_VERSION_OVERRIDE='$VLLM_LOCAL_VERSION' \
+      PYTHONPATH='' PYTHONNOUSERSITE=1 \
+      python -m pip install --no-build-isolation --no-deps -e .
+  "
+  print_summary
+}
+
+emit_env() {
+  resolve_python
+  "$ROOT_DIR/scripts/cann-stack-env" --profile "$PROFILE" --overlay "$OVERLAY" --no-python-env
+  if [[ -n "$PYTHON_LIB_DIR" ]]; then
+    printf 'export LD_LIBRARY_PATH=%q:"$LD_LIBRARY_PATH"\n' "$PYTHON_LIB_DIR"
+  fi
+  printf 'export VIRTUAL_ENV=%q\n' "$VLLM_ENV_DIR"
+  printf 'export PATH=%q:"$PATH"\n' "$VLLM_ENV_DIR/bin"
+  printf 'export VLLM_VERSION=%q\n' "$VLLM_VERSION"
+  printf 'export VLLM_TARGET_DEVICE=%q\n' "$VLLM_TARGET_DEVICE"
+  printf 'unset PYTHONHOME\n'
+}
+
+print_summary() {
+  if [[ -z "${VLLM_ENV_DIR:-}" ]]; then
+    resolve_python_optional
+  fi
+  cat <<EOF
+profile: $PROFILE
+overlay: $OVERLAY
+python: $PYTHON_BIN
+venv: $VLLM_ENV_DIR
+vllm_version: $VLLM_VERSION
+vllm_local_version: $VLLM_LOCAL_VERSION
+vllm_source: $VLLM_SOURCE_DIR
+requirements: $REQ_FILE
+vllm_requirements: $VLLM_REQ_FILE
+EOF
+}
+
+check_env() {
+  resolve_python
+  [[ -x "$VLLM_ENV_DIR/bin/python" ]] || fail "vLLM env not found: $VLLM_ENV_DIR"
+  bash --noprofile --norc -lc "
+    set -euo pipefail
+    eval \"\$('$ROOT_DIR/scripts/cann-stack-vllm-env' --profile '$PROFILE' --overlay '$OVERLAY' --python '$PYTHON_BIN')\"
+    python - <<'PY'
+import importlib
+
+mods = ['torch', 'torch_npu', 'vllm', 'vllm_ascend']
+for mod in mods:
+    loaded = importlib.import_module(mod)
+    print(f'{mod}: {getattr(loaded, \"__version__\", \"imported\")}')
+PY
+  "
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --overlay)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --overlay"
+      OVERLAY="$1"
+      ;;
+    --python)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --python"
+      PYTHON_BIN="$1"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    emit|install|summary|check)
+      COMMAND="$1"
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+load_profile
+
+case "$COMMAND" in
+  emit)
+    emit_env
+    ;;
+  install)
+    install_env
+    ;;
+  summary)
+    print_summary
+    ;;
+  check)
+    check_env
+    ;;
+  *)
+    fail "unknown command: $COMMAND"
+    ;;
+esac

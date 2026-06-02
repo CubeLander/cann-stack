@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+BASELINE_FILE="$ROOT_DIR/config/baselines/cann-8.5.0.sources.tsv"
+OVERLAY="${HUST_ASCEND_RUNTIME_ROOT:-${HOME}/.hust_ascend_runtime}/overlays/current"
+REPOS=()
+JOBS="$(nproc)"
+DRY_RUN=0
+CLONE=1
+INSTALL=1
+FORCE_OPP_VIEW=0
+OPS_FILTER=""
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-build-ops [options] [repo...]
+
+Clone, build, package, and optionally install CANN source-op repos into the
+managed OPP overlay. With no repo arguments, builds the vLLM-relevant set:
+
+  opbase ops-math ops-nn ops-transformer
+
+Options:
+  --profile PATH      Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --baseline PATH     Baseline TSV. Defaults to config/baselines/cann-8.5.0.sources.tsv.
+  --overlay PATH      Overlay root. Defaults to $HUST_ASCEND_RUNTIME_ROOT/overlays/current.
+  --ops NAME          Pass --ops=NAME to repo build.sh. Useful for narrow experiments.
+  --no-clone          Do not clone missing repos.
+  --no-install        Build packages but do not run package installers.
+  --force-opp-view    Recreate the managed OPP view before installing packages.
+  --dry-run           Print commands instead of executing them.
+  -j N                Parallel build jobs. Defaults to nproc.
+  -h,--help           Show this help.
+
+Examples:
+  scripts/cann-stack-build-ops --dry-run
+  scripts/cann-stack-build-ops ops-transformer --ops add_example
+  scripts/cann-stack-build-ops opbase ops-math ops-nn ops-transformer
+EOF
+}
+
+fail() {
+  printf '[cann-stack-build-ops] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+load_profile() {
+  PROFILE="$(abspath "$PROFILE")"
+  BASELINE_FILE="$(abspath "$BASELINE_FILE")"
+  OVERLAY="$(abspath "$OVERLAY")"
+  [[ -f "$PROFILE" ]] || fail "profile not found: $PROFILE"
+  [[ -f "$BASELINE_FILE" ]] || fail "baseline not found: $BASELINE_FILE"
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+
+  : "${HUST_ASCEND_RUNTIME_ROOT:?missing HUST_ASCEND_RUNTIME_ROOT}"
+  : "${CANN_VERSION:?missing CANN_VERSION}"
+  : "${TARGET_SOC:?missing TARGET_SOC}"
+
+  REPOS_ROOT="${CANN_STACK_REPOS_ROOT:-${HUST_ASCEND_RUNTIME_ROOT}/repos/cann-${CANN_VERSION}}"
+  BUILD_SOC="${BUILD_SOC:-ascend${TARGET_SOC}}"
+}
+
+repo_path() {
+  local wanted="$1"
+  local name manifest_path url revision revision_commit release_tag release_tag_commit
+  while IFS=$'\t' read -r name manifest_path url revision revision_commit release_tag release_tag_commit; do
+    [[ -n "${name:-}" ]] || continue
+    [[ "$name" == \#* ]] && continue
+    if [[ "$name" == "$wanted" ]]; then
+      printf '%s/%s\n' "$REPOS_ROOT" "$manifest_path"
+      return 0
+    fi
+  done < "$BASELINE_FILE"
+  return 1
+}
+
+run_cmd() {
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '+'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+run_shell() {
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '+ bash --noprofile --norc -lc %q\n' "$1"
+  else
+    bash --noprofile --norc -lc "$1"
+  fi
+}
+
+prepare_opp_view() {
+  [[ "$INSTALL" == "1" ]] || return 0
+  if [[ -d "$OVERLAY/opp" && "$FORCE_OPP_VIEW" != "1" ]]; then
+    return 0
+  fi
+
+  local args=(--profile "$PROFILE" --overlay "$OVERLAY")
+  if [[ "$FORCE_OPP_VIEW" == "1" ]]; then
+    args+=(--force)
+  fi
+  run_cmd "$ROOT_DIR/scripts/cann-stack-opp-view" "${args[@]}"
+}
+
+record_install() {
+  local repo="$1" path="$2" package="$3"
+  local manifest commit dirty timestamp package_sha ops_value
+
+  [[ "$DRY_RUN" != "1" ]] || return 0
+
+  mkdir -p "$OVERLAY/.cann-stack"
+  manifest="$OVERLAY/.cann-stack/installs.tsv"
+  if [[ ! -f "$manifest" ]]; then
+    printf 'timestamp\trepo\tcommit\tdirty\tops\tpackage\tpackage_sha256\n' >"$manifest"
+  fi
+
+  timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  commit="$(git -C "$path" rev-parse HEAD)"
+  dirty=0
+  if [[ -n "$(git -C "$path" status --porcelain)" ]]; then
+    dirty=1
+  fi
+  package_sha="$(sha256sum "$package" | awk '{print $1}')"
+  ops_value="${OPS_FILTER:-all}"
+
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$timestamp" "$repo" "$commit" "$dirty" "$ops_value" "$package" "$package_sha" >>"$manifest"
+}
+
+clone_repo() {
+  local repo="$1"
+  [[ "$CLONE" == "1" ]] || return 0
+  run_cmd "$ROOT_DIR/scripts/cann-stack-repos" --baseline "$BASELINE_FILE" --root "$REPOS_ROOT" clone "$repo"
+}
+
+build_repo() {
+  local repo="$1"
+  local path package build_args
+  path="$(repo_path "$repo")" || fail "repo not found in baseline: $repo"
+  [[ -d "$path" || "$DRY_RUN" == "1" ]] || fail "repo checkout not found: $path"
+
+  build_args="--pkg --soc=${BUILD_SOC} -j${JOBS}"
+  if [[ -n "$OPS_FILTER" ]]; then
+    build_args="$build_args --ops=${OPS_FILTER}"
+  fi
+
+  run_shell "set -euo pipefail
+    eval \"\$('$ROOT_DIR/scripts/cann-stack-env' --profile '$PROFILE' --overlay '$OVERLAY')\"
+    if [[ -x \"\$HOME/.local/bin/cmake\" ]]; then export PATH=\"\$HOME/.local/bin:\$PATH\"; fi
+    cd '$path'
+    bash build.sh $build_args"
+
+  [[ "$INSTALL" == "1" ]] || return 0
+  package="$(find "$path/build_out" -maxdepth 1 -type f -name '*.run' -printf '%T@ %p\n' 2>/dev/null | sort -nr | awk 'NR == 1 {print $2}')"
+  [[ -n "$package" || "$DRY_RUN" == "1" ]] || fail "no .run package found under $path/build_out"
+
+  run_shell "set -euo pipefail
+    eval \"\$('$ROOT_DIR/scripts/cann-stack-env' --profile '$PROFILE' --overlay '$OVERLAY')\"
+    '$package' --quiet --install-path='$OVERLAY/opp'"
+  record_install "$repo" "$path" "$package"
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --baseline)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --baseline"
+      BASELINE_FILE="$1"
+      ;;
+    --overlay)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --overlay"
+      OVERLAY="$1"
+      ;;
+    --ops)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --ops"
+      OPS_FILTER="$1"
+      ;;
+    --no-clone)
+      CLONE=0
+      ;;
+    --no-install)
+      INSTALL=0
+      ;;
+    --force-opp-view)
+      FORCE_OPP_VIEW=1
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    -j)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for -j"
+      JOBS="$1"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      fail "unknown option: $1"
+      ;;
+    *)
+      REPOS+=("$1")
+      ;;
+  esac
+  shift
+done
+
+load_profile
+if [[ "${#REPOS[@]}" == "0" ]]; then
+  REPOS=(opbase ops-math ops-nn ops-transformer)
+fi
+
+prepare_opp_view
+for repo in "${REPOS[@]}"; do
+  clone_repo "$repo"
+  build_repo "$repo"
+done

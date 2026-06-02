@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+OVERLAY="${HUST_ASCEND_RUNTIME_ROOT:-${HOME}/.hust_ascend_runtime}/overlays/current"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-vllm-smoke [options]
+
+Run an import-level smoke test for the managed vLLM Ascend runtime env.
+
+Options:
+  --profile PATH   Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --overlay PATH   Overlay root. Defaults to $HUST_ASCEND_RUNTIME_ROOT/overlays/current.
+  -h,--help        Show this help.
+EOF
+}
+
+fail() {
+  printf '[cann-stack-vllm-smoke] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --overlay)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --overlay"
+      OVERLAY="$1"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+"$ROOT_DIR/scripts/cann-stack-vllm-env" --profile "$PROFILE" --overlay "$OVERLAY" check

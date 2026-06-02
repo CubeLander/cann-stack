@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+RUNTIME_ROOT="${HUST_ASCEND_RUNTIME_ROOT:-${HOME}/.hust_ascend_runtime}"
+OVERLAYS_ROOT="$RUNTIME_ROOT/overlays"
+COMMAND=""
+NAME=""
+FORCE=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-overlay [options] <command> [name]
+
+Commands:
+  list                 List overlay workspaces.
+  create NAME          Create an overlay workspace and OPP view.
+  switch NAME          Point overlays/current at an existing overlay workspace.
+  adopt-current NAME   Move an existing real overlays/current directory to NAME,
+                       then make current a symlink to NAME.
+  summary [NAME]       Summarize NAME, or current when NAME is omitted.
+
+Options:
+  --profile PATH   Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --root PATH      Overlay root. Defaults to $HUST_ASCEND_RUNTIME_ROOT/overlays.
+  --force          Allow replacing a cann-stack-managed target for create/adopt.
+  -h,--help        Show this help.
+
+Examples:
+  scripts/cann-stack-overlay adopt-current baseline
+  scripts/cann-stack-overlay create exp-a
+  scripts/cann-stack-overlay switch exp-a
+  eval "$(scripts/cann-stack-vllm-env)"
+EOF
+}
+
+fail() {
+  printf '[cann-stack-overlay] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+validate_name() {
+  local value="$1"
+  [[ -n "$value" ]] || fail "missing overlay name"
+  [[ "$value" != "current" ]] || fail "overlay name 'current' is reserved"
+  [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] || fail "invalid overlay name: $value"
+}
+
+overlay_path() {
+  printf '%s/%s\n' "$OVERLAYS_ROOT" "$1"
+}
+
+current_path() {
+  printf '%s/current\n' "$OVERLAYS_ROOT"
+}
+
+write_metadata() {
+  local path="$1" name="$2"
+  mkdir -p "$path/.cann-stack"
+  {
+    printf 'name=%s\n' "$name"
+    printf 'profile=%s\n' "$PROFILE"
+    printf 'created_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } >"$path/.cann-stack/overlay.env"
+}
+
+create_overlay() {
+  validate_name "$NAME"
+  local path
+  path="$(overlay_path "$NAME")"
+  if [[ -e "$path" ]]; then
+    if [[ "$FORCE" != "1" ]]; then
+      fail "$path already exists; use --force to recreate a cann-stack-managed overlay"
+    fi
+    [[ -f "$path/.cann-stack/overlay.env" ]] || fail "$path is not cann-stack managed"
+    rm -rf "$path"
+  fi
+
+  mkdir -p "$path"
+  write_metadata "$path" "$NAME"
+  "$ROOT_DIR/scripts/cann-stack-opp-view" --profile "$PROFILE" --overlay "$path"
+}
+
+switch_overlay() {
+  validate_name "$NAME"
+  local target current tmp
+  target="$(overlay_path "$NAME")"
+  current="$(current_path)"
+  [[ -d "$target" ]] || fail "overlay not found: $target"
+
+  mkdir -p "$OVERLAYS_ROOT"
+  if [[ -L "$current" ]]; then
+    rm "$current"
+  elif [[ -e "$current" ]]; then
+    fail "$current is a real directory; run adopt-current first or move it manually"
+  fi
+
+  tmp="$OVERLAYS_ROOT/.current.$$"
+  ln -s "$NAME" "$tmp"
+  mv -T "$tmp" "$current"
+  printf '[OK] current overlay -> %s\n' "$target"
+}
+
+adopt_current() {
+  validate_name "$NAME"
+  local current target
+  current="$(current_path)"
+  target="$(overlay_path "$NAME")"
+
+  [[ -e "$current" ]] || fail "$current does not exist"
+  [[ ! -L "$current" ]] || fail "$current is already a symlink"
+  if [[ -e "$target" ]]; then
+    if [[ "$FORCE" != "1" ]]; then
+      fail "$target already exists"
+    fi
+    [[ -f "$target/.cann-stack/overlay.env" ]] || fail "$target is not cann-stack managed"
+    rm -rf "$target"
+  fi
+
+  mv "$current" "$target"
+  write_metadata "$target" "$NAME"
+  ln -s "$NAME" "$current"
+  printf '[OK] adopted current overlay as %s\n' "$target"
+}
+
+list_overlays() {
+  local entry base marker current_target current
+  mkdir -p "$OVERLAYS_ROOT"
+  current="$(current_path)"
+  current_target=""
+  if [[ -L "$current" ]]; then
+    current_target="$(readlink "$current")"
+  fi
+
+  shopt -s nullglob
+  for entry in "$OVERLAYS_ROOT"/*; do
+    base="$(basename "$entry")"
+    [[ "$base" != "current" ]] || continue
+    [[ -d "$entry" ]] || continue
+    marker=""
+    if [[ "$base" == "$current_target" ]]; then
+      marker="*"
+    fi
+    printf '%s%-24s %s\n' "$marker" "$base" "$entry"
+  done
+  shopt -u nullglob
+
+  if [[ -e "$current" && ! -L "$current" ]]; then
+    printf '*%-23s %s\n' "current(real-dir)" "$current"
+  fi
+}
+
+summary_overlay() {
+  local target name source_opp manifest
+  name="${NAME:-current}"
+  if [[ "$name" == "current" ]]; then
+    target="$(current_path)"
+  else
+    validate_name "$name"
+    target="$(overlay_path "$name")"
+  fi
+  [[ -e "$target" ]] || fail "overlay not found: $target"
+
+  printf 'overlay: %s\n' "$target"
+  if [[ -L "$target" ]]; then
+    printf 'symlink_target: %s\n' "$(readlink "$target")"
+  fi
+  if [[ -f "$target/.cann-stack/overlay.env" ]]; then
+    sed -n '1,20p' "$target/.cann-stack/overlay.env"
+  fi
+  if [[ -f "$target/opp/.cann-stack-opp-view" ]]; then
+    source_opp="$(sed -n 's/^source_opp=//p' "$target/opp/.cann-stack-opp-view")"
+    printf 'source_opp: %s\n' "$source_opp"
+  fi
+  if [[ -d "$target/opp/vendors" ]]; then
+    printf 'vendors:\n'
+    find "$target/opp/vendors" -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' | sort
+  fi
+  manifest="$target/.cann-stack/installs.tsv"
+  if [[ -f "$manifest" ]]; then
+    printf 'installs_manifest: %s\n' "$manifest"
+    tail -n 5 "$manifest"
+  fi
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$(abspath "$1")"
+      ;;
+    --root)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --root"
+      OVERLAYS_ROOT="$1"
+      ;;
+    --force)
+      FORCE=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    list|create|switch|adopt-current|summary)
+      COMMAND="$1"
+      ;;
+    *)
+      if [[ -z "$COMMAND" ]]; then
+        fail "unknown argument: $1"
+      fi
+      NAME="$1"
+      ;;
+  esac
+  shift
+done
+
+[[ -n "$COMMAND" ]] || {
+  usage >&2
+  exit 2
+}
+
+OVERLAYS_ROOT="$(abspath "$OVERLAYS_ROOT")"
+PROFILE="$(abspath "$PROFILE")"
+
+case "$COMMAND" in
+  list)
+    list_overlays
+    ;;
+  create)
+    create_overlay
+    ;;
+  switch)
+    switch_overlay
+    ;;
+  adopt-current)
+    adopt_current
+    ;;
+  summary)
+    summary_overlay
+    ;;
+  *)
+    fail "unknown command: $COMMAND"
+    ;;
+esac

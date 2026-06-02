@@ -1,5 +1,6 @@
 .cache/
 build/
+drafts/
 out/
 local.env
 *.log

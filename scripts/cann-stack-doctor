@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+OVERLAY="${HUST_ASCEND_RUNTIME_ROOT:-${HOME}/.hust_ascend_runtime}/overlays/current"
+VLLM=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-doctor [options]
+
+Print where the active managed environment resolves CANN, OPP, custom vendors,
+and optional vLLM runtime packages from.
+
+Options:
+  --profile PATH   Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --overlay PATH   Overlay root. Defaults to $HUST_ASCEND_RUNTIME_ROOT/overlays/current.
+  --vllm           Include vLLM runtime import checks.
+  -h,--help        Show this help.
+EOF
+}
+
+fail() {
+  printf '[cann-stack-doctor] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --overlay)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --overlay"
+      OVERLAY="$1"
+      ;;
+    --vllm)
+      VLLM=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+if [[ "$VLLM" == "1" ]]; then
+  eval "$("$ROOT_DIR/scripts/cann-stack-vllm-env" --profile "$PROFILE" --overlay "$OVERLAY")"
+else
+  eval "$("$ROOT_DIR/scripts/cann-stack-env" --profile "$PROFILE" --overlay "$OVERLAY")"
+fi
+
+printf 'profile: %s\n' "${CANN_STACK_PROFILE:-}"
+printf 'overlay: %s\n' "${CANN_STACK_OVERLAY:-none}"
+printf 'ascend_home: %s\n' "${ASCEND_HOME_PATH:-}"
+printf 'ascend_opp: %s\n' "${ASCEND_OPP_PATH:-}"
+printf 'atb_home: %s\n' "${ATB_HOME_PATH:-}"
+printf 'custom_opp: %s\n' "${ASCEND_CUSTOM_OPP_PATH:-}"
+printf 'atc: %s\n' "$(command -v atc || true)"
+printf 'python: %s\n' "$(command -v python || true)"
+printf 'virtual_env: %s\n' "${VIRTUAL_ENV:-}"
+
+if [[ -f "${ASCEND_OPP_PATH:-}/.cann-stack-opp-view" ]]; then
+  printf 'opp_view: managed\n'
+  sed -n 's/^source_opp=/source_opp: /p' "$ASCEND_OPP_PATH/.cann-stack-opp-view"
+else
+  printf 'opp_view: official-or-unmanaged\n'
+fi
+
+if [[ -d "${ASCEND_OPP_PATH:-}/vendors" ]]; then
+  printf 'vendors:\n'
+  find "$ASCEND_OPP_PATH/vendors" -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' | sort
+fi
+
+if [[ -f "${CANN_STACK_OVERLAY:-}/.cann-stack/installs.tsv" ]]; then
+  printf 'recent_overlay_installs:\n'
+  tail -n 5 "$CANN_STACK_OVERLAY/.cann-stack/installs.tsv"
+fi
+
+if [[ "$VLLM" == "1" ]]; then
+  python - <<'PY'
+import importlib
+import torch
+
+for mod in ["torch", "torch_npu", "vllm", "vllm_ascend"]:
+    loaded = importlib.import_module(mod)
+    print(f"{mod}: {getattr(loaded, '__version__', 'imported')}")
+print(f"npu_available: {torch.npu.is_available()}")
+print(f"npu_device_count: {torch.npu.device_count()}")
+PY
+fi

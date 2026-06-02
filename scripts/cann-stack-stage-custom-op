@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+BASELINE_FILE="$ROOT_DIR/config/baselines/cann-8.5.0.sources.tsv"
+REPO="ops-transformer"
+OP_NAME="kv_cache_repack_example"
+DRY_RUN=0
+UNSTAGE=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-stage-custom-op [options]
+
+Copy a cann-stack-maintained custom op into the CANN source checkout used as
+the package build host. This does not install the op; run cann-stack-build-ops
+after staging.
+
+Options:
+  --profile PATH      Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --baseline PATH     Baseline TSV. Defaults to config/baselines/cann-8.5.0.sources.tsv.
+  --repo NAME         Source repo to stage into. Defaults to ops-transformer.
+  --op NAME           Custom op name. Defaults to kv_cache_repack_example.
+  --unstage           Remove the staged op and restore the repo build entry point.
+  --dry-run           Print actions without modifying files.
+  -h,--help           Show this help.
+
+Example:
+  scripts/cann-stack-stage-custom-op --op kv_cache_repack_example
+  scripts/cann-stack-build-ops ops-transformer --ops kv_cache_repack_example
+  scripts/cann-stack-stage-custom-op --op kv_cache_repack_example --unstage
+EOF
+}
+
+fail() {
+  printf '[cann-stack-stage-custom-op] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+run_cmd() {
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '+'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+load_profile() {
+  PROFILE="$(abspath "$PROFILE")"
+  BASELINE_FILE="$(abspath "$BASELINE_FILE")"
+  [[ -f "$PROFILE" ]] || fail "profile not found: $PROFILE"
+  [[ -f "$BASELINE_FILE" ]] || fail "baseline not found: $BASELINE_FILE"
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+
+  : "${HUST_ASCEND_RUNTIME_ROOT:?missing HUST_ASCEND_RUNTIME_ROOT}"
+  : "${CANN_VERSION:?missing CANN_VERSION}"
+
+  REPOS_ROOT="${CANN_STACK_REPOS_ROOT:-${HUST_ASCEND_RUNTIME_ROOT}/repos/cann-${CANN_VERSION}}"
+}
+
+repo_path() {
+  local wanted="$1"
+  local name manifest_path url revision revision_commit release_tag release_tag_commit
+  while IFS=$'\t' read -r name manifest_path url revision revision_commit release_tag release_tag_commit; do
+    [[ -n "${name:-}" ]] || continue
+    [[ "$name" == \#* ]] && continue
+    if [[ "$name" == "$wanted" ]]; then
+      printf '%s/%s\n' "$REPOS_ROOT" "$manifest_path"
+      return 0
+    fi
+  done < "$BASELINE_FILE"
+  return 1
+}
+
+patch_ops_transformer_custom_build() {
+  local cmake_file="$1"
+  local op_name="$2"
+  local tmp_file
+
+  if grep -Fq "STREQUAL \"$op_name\"" "$cmake_file"; then
+    return 0
+  fi
+
+  tmp_file="$(mktemp)"
+  awk -v op="$op_name" '
+    {
+      print
+      if (in_add_example && $0 == "endif()") {
+        print ""
+        print "if(\"${ASCEND_OP_NAME}\" STREQUAL \"" op "\")"
+        print "    add_subdirectory(examples)"
+        print "    list(APPEND OP_DIR_LIST ${CMAKE_CURRENT_SOURCE_DIR}/examples/${ASCEND_OP_NAME})"
+        print "endif()"
+        in_add_example = 0
+      }
+      if ($0 == "if(\"${ASCEND_OP_NAME}\" STREQUAL \"add_example\")") {
+        in_add_example = 1
+      }
+    }
+  ' "$cmake_file" > "$tmp_file"
+
+  if ! grep -Fq "STREQUAL \"$op_name\"" "$tmp_file"; then
+    rm -f "$tmp_file"
+    fail "could not find add_example insertion point in $cmake_file"
+  fi
+
+  run_cmd mv "$tmp_file" "$cmake_file"
+}
+
+stage_op() {
+  local source_dir repo_dir dest_dir cmake_file
+  source_dir="$ROOT_DIR/custom-ops/$OP_NAME"
+  if [[ "$UNSTAGE" != "1" ]]; then
+    [[ -d "$source_dir" ]] || fail "custom op source not found: $source_dir"
+  fi
+
+  repo_dir="$(repo_path "$REPO")" || fail "repo not found in baseline: $REPO"
+  [[ -d "$repo_dir" ]] || fail "repo checkout not found: $repo_dir"
+
+  case "$REPO" in
+    ops-transformer)
+      dest_dir="$repo_dir/examples/$OP_NAME"
+      cmake_file="$repo_dir/cmake/custom_build.cmake"
+      [[ -f "$cmake_file" ]] || fail "custom build file not found: $cmake_file"
+      if [[ "$UNSTAGE" == "1" ]]; then
+        run_cmd rm -rf "$dest_dir"
+        run_cmd git -C "$repo_dir" restore -- cmake/custom_build.cmake
+      else
+        run_cmd mkdir -p "$dest_dir"
+        run_cmd cp -a "$source_dir/." "$dest_dir/"
+        if [[ "$DRY_RUN" == "1" ]]; then
+          printf '+ patch %q for %q\n' "$cmake_file" "$OP_NAME"
+        else
+          patch_ops_transformer_custom_build "$cmake_file" "$OP_NAME"
+        fi
+      fi
+      ;;
+    *)
+      fail "staging is currently implemented only for ops-transformer"
+      ;;
+  esac
+
+  if [[ "$UNSTAGE" == "1" ]]; then
+    printf '[OK] unstaged %s from %s\n' "$OP_NAME" "$repo_dir"
+  else
+    printf '[OK] staged %s into %s\n' "$OP_NAME" "$repo_dir"
+    printf 'next: scripts/cann-stack-build-ops %s --ops %s\n' "$REPO" "$OP_NAME"
+  fi
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --baseline)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --baseline"
+      BASELINE_FILE="$1"
+      ;;
+    --repo)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --repo"
+      REPO="$1"
+      ;;
+    --op)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --op"
+      OP_NAME="$1"
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    --unstage)
+      UNSTAGE=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+load_profile
+stage_op

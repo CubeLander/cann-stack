@@ -188,36 +188,36 @@ The active Python environment still needs its own package management for
 
 ### OPP and Ops Packages
 
-`ASCEND_OPP_PATH` currently points at the official staging OPP directory:
+`ASCEND_OPP_PATH` should remain pointed at the official staging OPP directory
+for runtime:
 
 ```text
 $ASCEND_HOME_PATH/opp
 ```
 
-Treat OPP overlay as a complete view rather than a simple path list. A robust
-implementation should generate:
+Source-built custom-op packages can still be installed into the active overlay:
 
 ```text
 $HOME/.hust_ascend_runtime/overlays/current/opp
 ```
 
-by starting from official `staging/opp` and replacing selected files such as:
+The overlay OPP area is useful for package installation, manifesting, and
+rollback, but it is not used as `ASCEND_OPP_PATH` at runtime. ACL runtime
+registries have failed on an OPP root made from a symlink view, including a
+minimal NPU transpose failing with `Transpose OP tiling_funcs NULL`.
 
-```text
-op_proto
-op_impl
-op_tiling
-kernel config/json/bin payloads
-vendor-specific custom op directories
-```
-
-Then activate:
+Activation should instead source each overlay vendor environment:
 
 ```bash
-export ASCEND_OPP_PATH="$OVERLAY/opp"
-export PYTHONPATH="$OVERLAY/opp/built-in/op_impl/ai_core/tbe:$PYTHONPATH"
-export LD_LIBRARY_PATH="$OVERLAY/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/$(uname -m):$LD_LIBRARY_PATH"
+for vendor_env in "$OVERLAY"/opp/vendors/*/bin/set_env.bash; do
+  source "$vendor_env"
+done
 ```
+
+Those vendor scripts populate `ASCEND_CUSTOM_OPP_PATH`, op-api libraries, and
+related search paths while the official staging OPP remains the baseline.
+See `docs/operator-workflow.md` for the end-to-end edit, build, install, and
+verify workflow.
 
 This matters most for `opbase`, `ops_math`, `ops_nn`, and `ops_transformer`.
 For vLLM Ascend, `ops_transformer`, `ops_nn`, and `ops_math` are likely the
@@ -262,7 +262,7 @@ Current behavior:
 - source staging NNAL ATB
 - prepend the managed Python venv's `site-packages` when it exists
 - prepend overlay `bin`, `lib64`, `lib`, `python/site-packages`, and `cmake`
-- optionally point `ASCEND_OPP_PATH` to overlay OPP if it exists
+- keep `ASCEND_OPP_PATH` on the official staging OPP
 - source overlay OPP vendor `bin/set_env.bash` files so custom vendors populate
   `ASCEND_CUSTOM_OPP_PATH` and op API libraries
 - print a concise summary for `doctor`
@@ -274,6 +274,28 @@ recorded in `config/python/cann-8.5.0-build-requirements.txt`: `absl-py`,
 `$HOME/.hust_ascend_runtime/python/cann-8.5.0-py39` unless there is a concrete
 reason to use conda; conda should be treated as a fallback because replacing the
 interpreter environment can also change library resolution and ABI behavior.
+
+The vLLM runtime uses a separate Python. Current openEuler 22.03 LTS repositories
+on this machine do not provide `python3.10` or `python3.11`, so
+`scripts/cann-stack-runtime-python install` installs a uv-managed CPython under
+`$HOME/.hust_ascend_runtime/python/uv`. `scripts/cann-stack-vllm-env install`
+then creates `$HOME/.hust_ascend_runtime/python/vllm-ascend-0.13.0-py310` and
+installs `vllm-ascend==0.13.0`.
+
+The vLLM package is intentionally not installed from the PyPI
+`vllm==0.13.0` wheel metadata. That metadata asks for CUDA-oriented
+dependencies including `torch==2.9.0`, while the Ascend runtime here uses
+`torch==2.8.0+cpu` and `torch-npu==2.8.0.post2`. To mirror the known-working
+TraceLoom container, `scripts/cann-stack-vllm-env install` clones the vLLM
+source commit recorded in the profile and installs it editable with:
+
+```bash
+VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.13.0+empty \
+  python -m pip install --no-build-isolation --no-deps -e .
+```
+
+That source checkout lives under
+`$HOME/.hust_ascend_runtime/repos/vllm/vllm-0.13.0`.
 
 Follow with a `doctor` command that verifies:
 

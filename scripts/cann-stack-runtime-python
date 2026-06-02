@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+COMMAND="install"
+BOOTSTRAP_PYTHON="/usr/bin/python3.9"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-runtime-python [options] [install|summary|find]
+
+Install a managed CPython for the vLLM runtime using uv's Python installer.
+The interpreter is stored under:
+
+  $HUST_ASCEND_RUNTIME_ROOT/python/uv
+
+Commands:
+  install   Install uv into a runtime-managed tool venv, then install Python.
+            This is the default command.
+  summary   Print resolved paths.
+  find      Print the managed runtime Python path.
+
+Options:
+  --profile PATH      Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --bootstrap-python  Python used only to install uv. Defaults to /usr/bin/python3.9.
+  -h,--help           Show this help.
+EOF
+}
+
+fail() {
+  printf '[cann-stack-runtime-python] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+load_profile() {
+  PROFILE="$(abspath "$PROFILE")"
+  [[ -f "$PROFILE" ]] || fail "profile not found: $PROFILE"
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+
+  : "${HUST_ASCEND_RUNTIME_ROOT:?missing HUST_ASCEND_RUNTIME_ROOT}"
+  : "${VLLM_UV_PYTHON_VERSION:?missing VLLM_UV_PYTHON_VERSION}"
+
+  UV_TOOL_DIR="$HUST_ASCEND_RUNTIME_ROOT/tools/uv-venv"
+  UV_BIN="$UV_TOOL_DIR/bin/uv"
+  UV_PYTHON_INSTALL_DIR="$HUST_ASCEND_RUNTIME_ROOT/python/uv"
+}
+
+install_uv() {
+  [[ -x "$BOOTSTRAP_PYTHON" ]] || fail "bootstrap python not executable: $BOOTSTRAP_PYTHON"
+  if [[ ! -x "$UV_BIN" ]]; then
+    "$BOOTSTRAP_PYTHON" -m venv "$UV_TOOL_DIR"
+    "$UV_TOOL_DIR/bin/python" -m pip install --upgrade pip
+    "$UV_TOOL_DIR/bin/python" -m pip install uv
+  fi
+}
+
+install_python() {
+  install_uv
+  UV_PYTHON_INSTALL_DIR="$UV_PYTHON_INSTALL_DIR" "$UV_BIN" python install "$VLLM_UV_PYTHON_VERSION"
+}
+
+find_python() {
+  local candidate
+  shopt -s nullglob
+  for candidate in "$UV_PYTHON_INSTALL_DIR"/cpython-3.11-*/bin/python3.11 "$UV_PYTHON_INSTALL_DIR"/cpython-3.10-*/bin/python3.10; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+print_summary() {
+  cat <<EOF
+profile: $PROFILE
+uv: $UV_BIN
+python_version: $VLLM_UV_PYTHON_VERSION
+python_install_dir: $UV_PYTHON_INSTALL_DIR
+python: $(find_python || printf 'not-installed')
+EOF
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --bootstrap-python)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --bootstrap-python"
+      BOOTSTRAP_PYTHON="$1"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    install|summary|find)
+      COMMAND="$1"
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+load_profile
+
+case "$COMMAND" in
+  install)
+    install_python
+    print_summary
+    ;;
+  summary)
+    print_summary
+    ;;
+  find)
+    find_python || fail "managed runtime Python not installed"
+    ;;
+  *)
+    fail "unknown command: $COMMAND"
+    ;;
+esac

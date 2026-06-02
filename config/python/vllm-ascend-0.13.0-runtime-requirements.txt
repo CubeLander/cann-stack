@@ -1,0 +1,9 @@
+# Runtime Python packages for the vllm-ascend 0.13.0 line.
+#
+# vllm-ascend pulls the matched torch and torch-npu dependencies for this line.
+#
+# Do not add vllm==0.13.0 here: current PyPI metadata for vllm 0.13.0 requires
+# torch==2.9.0, while vllm-ascend 0.13.0 requires torch==2.8.0. The install
+# script installs vLLM from source with VLLM_TARGET_DEVICE=empty after this
+# resolver step, matching the TraceLoom container layout.
+vllm-ascend==0.13.0
