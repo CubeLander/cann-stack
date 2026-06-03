@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PROFILE="$ROOT_DIR/profiles/atlas-a2-910b-vllm-v0.13.0.env"
+PROFILE="$DEFAULT_PROFILE"
+BASELINE_FILE="$ROOT_DIR/config/baselines/cann-8.5.0.sources.tsv"
+OVERLAY="${HUST_ASCEND_RUNTIME_ROOT:-${HOME}/.hust_ascend_runtime}/overlays/current"
+REPO="ops-transformer"
+OP_NAME="kv_cache_block_gather"
+VENDOR_NAME=""
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/cann-stack-install-built-custom-op [options]
+
+Install an already-built single custom op from a CANN source repo build tree
+into the managed overlay OPP vendor layout. This bypasses CPack/.run packaging
+and is intended for fast custom-op iteration after cann-stack-build-ops
+successfully produced host libraries and kernel binaries.
+
+Options:
+  --profile PATH      Profile to load. Defaults to profiles/atlas-a2-910b-vllm-v0.13.0.env.
+  --baseline PATH     Baseline TSV. Defaults to config/baselines/cann-8.5.0.sources.tsv.
+  --overlay PATH      Overlay root. Defaults to $HUST_ASCEND_RUNTIME_ROOT/overlays/current.
+  --repo NAME         Source repo build tree to read. Defaults to ops-transformer.
+  --op NAME           Custom op name. Defaults to kv_cache_block_gather.
+  --vendor NAME       Overlay vendor name. Defaults to custom_zz_<op>.
+  --dry-run           Print actions without modifying files.
+  -h,--help           Show this help.
+
+Example:
+  scripts/cann-stack-install-built-custom-op --op kv_cache_block_gather
+  eval "$(scripts/cann-stack-env)"
+EOF
+}
+
+fail() {
+  printf '[cann-stack-install-built-custom-op] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$ROOT_DIR/$1" ;;
+  esac
+}
+
+run_cmd() {
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '+'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+install_file() {
+  local src="$1"
+  local dst="$2"
+  [[ -f "$src" ]] || fail "required build artifact not found: $src"
+  run_cmd install -D -m 0644 "$src" "$dst"
+}
+
+install_executable_file() {
+  local src="$1"
+  local dst="$2"
+  [[ -f "$src" ]] || fail "required build artifact not found: $src"
+  run_cmd install -D -m 0755 "$src" "$dst"
+}
+
+copy_dir_contents() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  [[ -d "$src_dir" ]] || fail "required build artifact directory not found: $src_dir"
+  run_cmd mkdir -p "$dst_dir"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '+ cp -a %q/. %q/\n' "$src_dir" "$dst_dir"
+  else
+    cp -a "$src_dir/." "$dst_dir/"
+  fi
+}
+
+load_profile() {
+  PROFILE="$(abspath "$PROFILE")"
+  BASELINE_FILE="$(abspath "$BASELINE_FILE")"
+  OVERLAY="$(abspath "$OVERLAY")"
+  [[ -f "$PROFILE" ]] || fail "profile not found: $PROFILE"
+  [[ -f "$BASELINE_FILE" ]] || fail "baseline not found: $BASELINE_FILE"
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+
+  : "${HUST_ASCEND_RUNTIME_ROOT:?missing HUST_ASCEND_RUNTIME_ROOT}"
+  : "${CANN_VERSION:?missing CANN_VERSION}"
+  : "${TARGET_SOC:?missing TARGET_SOC}"
+
+  REPOS_ROOT="${CANN_STACK_REPOS_ROOT:-${HUST_ASCEND_RUNTIME_ROOT}/repos/cann-${CANN_VERSION}}"
+  BUILD_SOC="${BUILD_SOC:-ascend${TARGET_SOC}}"
+  if [[ -z "$VENDOR_NAME" ]]; then
+    VENDOR_NAME="custom_zz_${OP_NAME}"
+  fi
+}
+
+repo_path() {
+  local wanted="$1"
+  local name manifest_path url revision revision_commit release_tag release_tag_commit
+  while IFS=$'\t' read -r name manifest_path url revision revision_commit release_tag release_tag_commit; do
+    [[ -n "${name:-}" ]] || continue
+    [[ "$name" == \#* ]] && continue
+    if [[ "$name" == "$wanted" ]]; then
+      printf '%s/%s\n' "$REPOS_ROOT" "$manifest_path"
+      return 0
+    fi
+  done < "$BASELINE_FILE"
+  return 1
+}
+
+camel_op_name() {
+  local op="$1"
+  local word result=""
+  IFS=_ read -ra words <<<"$op"
+  for word in "${words[@]}"; do
+    [[ -n "$word" ]] || continue
+    result+="${word^}"
+  done
+  printf '%s\n' "$result"
+}
+
+write_vendor_env() {
+  local vendor_dir="$1"
+  local env_file="$vendor_dir/bin/set_env.bash"
+  run_cmd mkdir -p "$vendor_dir/bin"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '+ write %q\n' "$env_file"
+    return 0
+  fi
+  cat >"$env_file" <<'EOF'
+#!/usr/bin/env bash
+_cann_stack_vendor_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export ASCEND_CUSTOM_OPP_PATH="${_cann_stack_vendor_dir}:${ASCEND_CUSTOM_OPP_PATH:-}"
+export LD_LIBRARY_PATH="${_cann_stack_vendor_dir}/op_api/lib:${LD_LIBRARY_PATH:-}"
+unset _cann_stack_vendor_dir
+EOF
+  chmod 0755 "$env_file"
+}
+
+write_uninstall() {
+  local vendor_dir="$1"
+  local script_file="$vendor_dir/scripts/uninstall.sh"
+  run_cmd mkdir -p "$vendor_dir/scripts"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '+ write %q\n' "$script_file"
+    return 0
+  fi
+  cat >"$script_file" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+vendor_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+rm -rf "$vendor_dir"
+EOF
+  chmod 0755 "$script_file"
+}
+
+write_version_info() {
+  local repo_dir="$1"
+  local vendor_dir="$2"
+  local version_file="$vendor_dir/version.info"
+  local commit dirty
+  commit="$(git -C "$repo_dir" rev-parse HEAD 2>/dev/null || printf unknown)"
+  dirty=0
+  if [[ -n "$(git -C "$repo_dir" status --porcelain 2>/dev/null || true)" ]]; then
+    dirty=1
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '+ write %q\n' "$version_file"
+    return 0
+  fi
+  cat >"$version_file" <<EOF
+vendor=${VENDOR_NAME}
+repo=${REPO}
+op=${OP_NAME}
+build_soc=${BUILD_SOC}
+source_commit=${commit}
+source_dirty=${dirty}
+installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+}
+
+install_built_op() {
+  local repo_dir build_dir vendor_dir camel_name kernel_dir
+  local op_info_src op_info_dst source_op_dir
+
+  repo_dir="$(repo_path "$REPO")" || fail "repo not found in baseline: $REPO"
+  [[ -d "$repo_dir" ]] || fail "repo checkout not found: $repo_dir"
+  build_dir="$repo_dir/build"
+  [[ -d "$build_dir" ]] || fail "repo build tree not found: $build_dir"
+
+  camel_name="$(camel_op_name "$OP_NAME")"
+  vendor_dir="$OVERLAY/opp/vendors/$VENDOR_NAME"
+  kernel_dir="$build_dir/binary/$BUILD_SOC/bin/$OP_NAME"
+
+  install_file "$build_dir/autogen/aclnn_${OP_NAME}.h" \
+    "$vendor_dir/op_api/include/aclnnop/aclnn_${OP_NAME}.h"
+  install_file "$build_dir/aclnn_ops_transformer_custom.h" \
+    "$vendor_dir/op_api/include/aclnnop/aclnn_ops_transformer_custom.h"
+  install_executable_file "$build_dir/libcust_opapi.so" \
+    "$vendor_dir/op_api/lib/libcust_opapi.so"
+
+  install_file "$build_dir/autogen/${OP_NAME}_proto.h" \
+    "$vendor_dir/op_proto/inc/${OP_NAME}_proto.h"
+  install_executable_file "$build_dir/libcust_opsproto_rt2.0.so" \
+    "$vendor_dir/op_proto/lib/linux/aarch64/libcust_opsproto_rt2.0.so"
+
+  install_executable_file "$build_dir/liboptiling.so" \
+    "$vendor_dir/op_impl/ai_core/tbe/op_tiling/liboptiling.so"
+  install_executable_file "$build_dir/libcust_opmaster_rt2.0.so" \
+    "$vendor_dir/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64/libcust_opmaster_rt2.0.so"
+  install_executable_file "$build_dir/common/tiling_sink_task-prefix/src/tiling_sink_task-build/libcust_opmaster.so" \
+    "$vendor_dir/op_impl/ai_core/tbe/op_master_device/lib/libcust_opmaster.so"
+
+  install_file "$build_dir/binary/$BUILD_SOC/bin/binary_info_config.json" \
+    "$vendor_dir/op_impl/ai_core/tbe/kernel/config/$BUILD_SOC/binary_info_config.json"
+  install_file "$build_dir/binary/$BUILD_SOC/bin/${OP_NAME}.json" \
+    "$vendor_dir/op_impl/ai_core/tbe/kernel/config/$BUILD_SOC/${OP_NAME}.json"
+  copy_dir_contents "$kernel_dir" \
+    "$vendor_dir/op_impl/ai_core/tbe/kernel/$BUILD_SOC/$OP_NAME"
+
+  op_info_src="$build_dir/autogen/aic-${BUILD_SOC}-ops-info.json"
+  op_info_dst="$vendor_dir/op_impl/ai_core/tbe/config/$BUILD_SOC/aic-${BUILD_SOC}-ops-info.json"
+  if [[ -f "$op_info_src" ]]; then
+    install_file "$op_info_src" "$op_info_dst"
+  fi
+
+  source_op_dir="$repo_dir/examples/$OP_NAME/op_kernel"
+  if [[ -d "$source_op_dir" ]]; then
+    copy_dir_contents "$source_op_dir" \
+      "$vendor_dir/op_impl/ai_core/tbe/${VENDOR_NAME}_impl/ascendc/$OP_NAME"
+  fi
+
+  write_vendor_env "$vendor_dir"
+  write_uninstall "$vendor_dir"
+  write_version_info "$repo_dir" "$vendor_dir"
+
+  printf '[OK] installed %s (%s) into %s\n' "$camel_name" "$OP_NAME" "$vendor_dir"
+  printf 'next: eval "$(%s/scripts/cann-stack-env --profile %q --overlay %q)"\n' "$ROOT_DIR" "$PROFILE" "$OVERLAY"
+}
+
+while (($#)); do
+  case "$1" in
+    --profile)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --profile"
+      PROFILE="$1"
+      ;;
+    --baseline)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --baseline"
+      BASELINE_FILE="$1"
+      ;;
+    --overlay)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --overlay"
+      OVERLAY="$1"
+      ;;
+    --repo)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --repo"
+      REPO="$1"
+      ;;
+    --op)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --op"
+      OP_NAME="$1"
+      ;;
+    --vendor)
+      shift
+      [[ $# -gt 0 ]] || fail "missing value for --vendor"
+      VENDOR_NAME="$1"
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+load_profile
+install_built_op
